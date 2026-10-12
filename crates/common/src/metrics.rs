@@ -11,15 +11,14 @@ use axum::{
 };
 use eyre::bail;
 use lazy_static::lazy_static;
-pub use prometheus::Histogram;
 use prometheus::{
-    Encoder, Gauge, GaugeVec, HistogramTimer, HistogramVec, IntCounter, IntCounterVec, IntGauge,
-    Opts, Registry, TextEncoder, exponential_buckets, linear_buckets,
-    register_gauge_vec_with_registry, register_gauge_with_registry,
-    register_histogram_vec_with_registry, register_histogram_with_registry,
-    register_int_counter_vec_with_registry, register_int_counter_with_registry,
-    register_int_gauge_with_registry,
+    Encoder, Gauge, GaugeVec, HistogramTimer, HistogramVec, IntCounterVec, IntGauge, Opts,
+    Registry, TextEncoder, exponential_buckets, linear_buckets, register_gauge_vec_with_registry,
+    register_gauge_with_registry, register_histogram_vec_with_registry,
+    register_histogram_with_registry, register_int_counter_vec_with_registry,
+    register_int_counter_with_registry, register_int_gauge_with_registry,
 };
+pub use prometheus::{Histogram, IntCounter};
 use tokio::net::TcpListener;
 use tracing::{error, info};
 

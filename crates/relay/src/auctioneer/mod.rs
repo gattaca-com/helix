@@ -34,8 +34,8 @@ use helix_common::{
     chain_info::ChainInfo,
     local_cache::LocalCache,
     metrics::{
-        MERGE_SIM, STATE_TRANSITION_COUNT, STATE_TRANSITION_LATENCY, SUB_STEP_DECODED_LOOP,
-        SUB_STEP_RECV_LOOP, WORKER_QUEUE_LEN, WORKER_UTIL,
+        Histogram, IntCounter, MERGE_SIM, STATE_TRANSITION_COUNT, STATE_TRANSITION_LATENCY,
+        SUB_STEP_DECODED_LOOP, SUB_STEP_RECV_LOOP, WORKER_QUEUE_LEN, WORKER_UTIL,
     },
     record_submission_step_ns,
     utils::utcnow_ns,
@@ -287,12 +287,9 @@ impl State {
         let step_dur = start.elapsed();
         tel.loop_worked += step_dur;
 
-        let task_name = format!("{start_state}+{event_tag}->{end_state}");
-
-        STATE_TRANSITION_COUNT.with_label_values(&[&task_name]).inc();
-        STATE_TRANSITION_LATENCY
-            .with_label_values(&[&task_name])
-            .observe(step_dur.as_nanos() as f64 / 1000.);
+        let (count, latency) = tel.transition_metrics(start_state, event_tag, end_state);
+        count.inc();
+        latency.observe(step_dur.as_nanos() as f64 / 1000.);
     }
 
     #[timed]
@@ -858,6 +855,9 @@ pub struct Telemetry {
     /// Count of every event handled this slot, keyed by `Event::as_str()`.
     /// Sums to the total number of events the state machine processed.
     event_counts: FxHashMap<&'static str, u32>,
+    /// Per `(start state, event, end state)`, so a step does not format and
+    /// look up its label.
+    transitions: FxHashMap<(&'static str, &'static str, &'static str), (IntCounter, Histogram)>,
 }
 
 impl Telemetry {
@@ -872,7 +872,23 @@ impl Telemetry {
             loop_start: Instant::now(),
             loop_worked: Duration::ZERO,
             event_counts: FxHashMap::default(),
+            transitions: FxHashMap::default(),
         }
+    }
+
+    fn transition_metrics(
+        &mut self,
+        start: &'static str,
+        event: &'static str,
+        end: &'static str,
+    ) -> &(IntCounter, Histogram) {
+        self.transitions.entry((start, event, end)).or_insert_with(|| {
+            let name = format!("{start}+{event}->{end}");
+            (
+                STATE_TRANSITION_COUNT.with_label_values(&[&name]),
+                STATE_TRANSITION_LATENCY.with_label_values(&[&name]),
+            )
+        })
     }
 
     /// Logged on every slot transition; `bid_slot` is the slot that just
