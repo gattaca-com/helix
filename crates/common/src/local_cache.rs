@@ -244,10 +244,29 @@ impl LocalCache {
 
     pub fn get_builder_info(&self, builder_pub_key: &BlsPublicKeyBytes) -> Option<BuilderInfo> {
         let mut info = self.builder_info_cache.get(builder_pub_key)?.clone();
+        self.apply_pool_state(builder_pub_key, &mut info);
+        Some(info)
+    }
+
+    /// As [`Self::get_builder_info`], written into `info`. Returns `false`,
+    /// leaving `info` untouched, for an unknown builder.
+    pub fn get_builder_info_into(
+        &self,
+        builder_pub_key: &BlsPublicKeyBytes,
+        info: &mut BuilderInfo,
+    ) -> bool {
+        let Some(cached) = self.builder_info_cache.get(builder_pub_key) else { return false };
+        info.clone_from(&cached);
+        drop(cached);
+        self.apply_pool_state(builder_pub_key, info);
+        true
+    }
+
+    fn apply_pool_state(&self, builder_pub_key: &BlsPublicKeyBytes, info: &mut BuilderInfo) {
         if !self.promotion_mode().applies() {
             // Locally configured collateral only. Contributions from other operator groups are
             // used from `Share`, where membership is validated and reservations are applied.
-            return Some(info);
+            return;
         }
 
         // Pool state is authoritative: collateral is net of reservations and status derives from
@@ -267,7 +286,6 @@ impl LocalCache {
                 info.is_optimistic = false;
             }
         }
-        Some(info)
     }
 
     pub fn promotion_mode(&self) -> PromotionMode {

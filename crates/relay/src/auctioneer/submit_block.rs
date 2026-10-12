@@ -41,7 +41,7 @@ impl<B: BidAdjustor> Context<B> {
         let submission_ref = submission_data.submission_ref;
         let submission_id = submission_data.submission_id;
 
-        let builder_info = self.builder_info(submission_data.submission.builder_pubkey());
+        let builder_info = self.take_builder_info(submission_data.submission.builder_pubkey());
 
         trace!("validating submission");
         let start_val = Nanos::now();
@@ -69,6 +69,7 @@ impl<B: BidAdjustor> Context<B> {
                         submission_ref,
                         Err(BuilderApiError::BidValidation(e)),
                     );
+                    self.return_builder_info(builder_info);
                     return;
                 }
             };
@@ -152,6 +153,7 @@ impl<B: BidAdjustor> Context<B> {
                     submission_ref,
                     Err(BuilderApiError::InternalError),
                 );
+                self.return_builder_info(builder_info);
                 return;
             }
         };
@@ -177,6 +179,7 @@ impl<B: BidAdjustor> Context<B> {
             builder_id = %builder_info.builder_id(),
         );
         let _guard = span.enter();
+        self.return_builder_info(builder_info);
 
         let req = ValidationRequest {
             priority: sim_priority(is_top_bid, is_optimistic),
