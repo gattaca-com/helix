@@ -7,8 +7,11 @@ use flux::{
 use flux_network::{Event, Network, TcpGroupConfig, Token};
 use flux_utils::{DCachePtr, SharedVector};
 use helix_common::{
-    BuilderConfig, FxDashMap, SubmissionTrace, api::builder_api::MAX_PAYLOAD_LENGTH, is_local_dev,
-    metrics::SUB_CLIENT_TO_SERVER_LATENCY, utils::utcnow_ns,
+    BuilderConfig, FxDashMap, SubmissionTrace,
+    api::builder_api::MAX_PAYLOAD_LENGTH,
+    is_local_dev,
+    metrics::{Histogram, SUB_CLIENT_TO_SERVER_LATENCY},
+    utils::utcnow_ns,
 };
 use helix_tcp_types::BID_SUB_HEADER_SIZE;
 use helix_types::BlsPublicKeyBytes;
@@ -80,6 +83,7 @@ pub struct BidSubmissionTcpListener {
     slot_events: Arc<SharedVector<SlotUpdate>>,
     bid_slot: u64,
     stats: Stats,
+    client_to_server_latency: Histogram,
 }
 
 impl BidSubmissionTcpListener {
@@ -121,6 +125,7 @@ impl BidSubmissionTcpListener {
             slot_events,
             bid_slot: 0,
             stats: Stats::default(),
+            client_to_server_latency: SUB_CLIENT_TO_SERVER_LATENCY.with_label_values(&["tcp"]),
         }
     }
 
@@ -211,8 +216,7 @@ impl Tile<HelixSpine> for BidSubmissionTcpListener {
                     let submission_ref = SubmissionRef::tcp(token.0, header.sequence_number);
 
                     let now = utcnow_ns();
-                    SUB_CLIENT_TO_SERVER_LATENCY
-                        .with_label_values(&["tcp"])
+                    self.client_to_server_latency
                         .observe((now.saturating_sub(send_ts.0) / 1000) as f64);
 
                     let trace = SubmissionTrace {
