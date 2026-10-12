@@ -14,7 +14,7 @@ use helix_common::{
     SimulatorConfig,
     decoder::SubmissionDecoderParams,
     http::client::HttpClient,
-    metrics::SimulatorMetrics,
+    metrics::{SUB_STEP_MERGE_SIMULATION, SUB_STEP_SIMULATION, SimulatorMetrics},
     record_submission_step,
     simulator::{
         BlockSimError, JsonValidationRequest, MergedJsonValidationRequest,
@@ -669,7 +669,7 @@ impl Validation {
             }
         }
 
-        record_submission_step("simulation", self.started.elapsed());
+        record_submission_step(&SUB_STEP_SIMULATION, self.started.elapsed());
 
         let error = res.as_ref().err().cloned();
         let bid = Bid::new(req.version, &req.submission, req.parent_beacon_block_root);
@@ -730,7 +730,7 @@ impl MergedValidation {
 
         SimulatorMetrics::sim_status(res.is_ok());
 
-        record_submission_step("merge_simulation", self.started.elapsed());
+        record_submission_step(&SUB_STEP_MERGE_SIMULATION, self.started.elapsed());
 
         let error = res.as_ref().err().cloned();
         let (result, txs) = match res {

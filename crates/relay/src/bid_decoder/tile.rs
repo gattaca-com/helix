@@ -14,7 +14,9 @@ use helix_common::{
     chain_info::ChainInfo,
     decoder::{SubmissionDecoder, SubmissionDecoderParams},
     local_cache::LocalCache,
-    metrics::SUBMISSION_REJECTS,
+    metrics::{
+        SUB_STEP_RECV_DECODED, SUB_STEP_RECV_WORKER, SUB_STEP_SIGNATURE, SUBMISSION_REJECTS,
+    },
     record_submission_step, record_submission_step_ns,
     utils::utcnow_ns,
 };
@@ -278,7 +280,7 @@ impl DecoderTile {
         bid_slot: u64,
         decode_start_ns: u64,
     ) -> Result<(SubmissionData, tracing::Span), BuilderApiError> {
-        record_submission_step_ns("recv_worker", trace.receive_ns.0, decode_start_ns);
+        record_submission_step_ns(&SUB_STEP_RECV_WORKER, trace.receive_ns.0, decode_start_ns);
         trace!("received by worker");
         let (
             submission,
@@ -406,7 +408,7 @@ impl DecoderTile {
         decoder_params.fork_name = decoder.fork_name();
 
         trace.decoded_ns = Nanos::now();
-        record_submission_step_ns("recv_decoded", trace.receive_ns.0, trace.decoded_ns.0);
+        record_submission_step_ns(&SUB_STEP_RECV_DECODED, trace.receive_ns.0, trace.decoded_ns.0);
 
         let builder_pubkey = *submission.builder_pubkey();
         let skip_sigverify = if let Some(expected_pubkey) = expected_pubkey {
@@ -508,7 +510,7 @@ fn verify_and_validate(
         let start_sig = Nanos::now();
         submission.verify_signature(chain_info.builder_domain)?;
         trace!("signature ok");
-        record_submission_step("signature", start_sig.elapsed());
+        record_submission_step(&SUB_STEP_SIGNATURE, start_sig.elapsed());
     }
     submission.validate_lengths(chain_info.max_blobs_per_block())?;
     Ok(())

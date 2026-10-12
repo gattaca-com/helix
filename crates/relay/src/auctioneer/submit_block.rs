@@ -6,7 +6,10 @@ use flux_profiler::timed;
 use helix_common::{
     self, BuilderInfo, SubmissionTrace,
     bid_submission::OptimisticVersion,
-    metrics::{BID_ADJUSTMENT_LATENCY, HYDRATION_CACHE_HITS, SUBMISSION_REJECTS},
+    metrics::{
+        BID_ADJUSTMENT_LATENCY, HYDRATION_CACHE_HITS, SUB_STEP_HYDRATION, SUB_STEP_VALIDATED,
+        SUBMISSION_REJECTS,
+    },
     record_submission_step,
 };
 use helix_types::{SignedBidSubmission, Submission};
@@ -119,7 +122,7 @@ impl<B: BidAdjustor> Context<B> {
             (OptimisticVersion::NotOptimistic, beats_top_bid)
         };
         let is_optimistic = optimistic_version.is_optimistic();
-        record_submission_step("validated", validated);
+        record_submission_step(&SUB_STEP_VALIDATED, validated);
 
         let (submission, maybe_tx_root) = match self.hydrate(submission_data.submission.clone()) {
             Ok(v) => v,
@@ -446,7 +449,7 @@ impl<B: BidAdjustor> Context<B> {
                     blob_cache_hits = hydrated.blob_cache_hits,
                     "hydration done"
                 );
-                record_submission_step("hydration", start.elapsed());
+                record_submission_step(&SUB_STEP_HYDRATION, start.elapsed());
 
                 HYDRATION_CACHE_HITS
                     .with_label_values(&["transaction"])

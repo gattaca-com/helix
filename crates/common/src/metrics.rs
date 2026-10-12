@@ -491,6 +491,23 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref SUB_STEP_START_HANDLER: Histogram = SUB_TRACE_LATENCY.with_label_values(&["start_handler"]);
+    pub static ref SUB_STEP_RECV_WORKER: Histogram = SUB_TRACE_LATENCY.with_label_values(&["recv_worker"]);
+    pub static ref SUB_STEP_RECV_DECODED: Histogram = SUB_TRACE_LATENCY.with_label_values(&["recv_decoded"]);
+    pub static ref SUB_STEP_SIGNATURE: Histogram = SUB_TRACE_LATENCY.with_label_values(&["signature"]);
+    pub static ref SUB_STEP_RECV_LOOP: Histogram = SUB_TRACE_LATENCY.with_label_values(&["recv_loop"]);
+    pub static ref SUB_STEP_DECODED_LOOP: Histogram = SUB_TRACE_LATENCY.with_label_values(&["decoded_loop"]);
+    pub static ref SUB_STEP_VALIDATED: Histogram = SUB_TRACE_LATENCY.with_label_values(&["validated"]);
+    pub static ref SUB_STEP_HYDRATION: Histogram = SUB_TRACE_LATENCY.with_label_values(&["hydration"]);
+    pub static ref SUB_STEP_RECV_TOP_BID: Histogram = SUB_TRACE_LATENCY.with_label_values(&["recv_top_bid"]);
+    pub static ref SUB_STEP_READ_BODY_TOP_BID: Histogram = SUB_TRACE_LATENCY.with_label_values(&["read_body_top_bid"]);
+    pub static ref SUB_STEP_DECODE_TOP_BID: Histogram = SUB_TRACE_LATENCY.with_label_values(&["decode_top_bid"]);
+    pub static ref SUB_STEP_RECV_TOP_BID_SLOW: Histogram = SUB_TRACE_LATENCY.with_label_values(&["recv_top_bid_slow"]);
+    pub static ref SUB_STEP_READ_BODY_TOP_BID_SLOW: Histogram = SUB_TRACE_LATENCY.with_label_values(&["read_body_top_bid_slow"]);
+    pub static ref SUB_STEP_DECODE_TOP_BID_SLOW: Histogram = SUB_TRACE_LATENCY.with_label_values(&["decode_top_bid_slow"]);
+    pub static ref SUB_STEP_SIMULATION: Histogram = SUB_TRACE_LATENCY.with_label_values(&["simulation"]);
+    pub static ref SUB_STEP_MERGE_SIMULATION: Histogram = SUB_TRACE_LATENCY.with_label_values(&["merge_simulation"]);
+
     pub static ref SUB_CLIENT_TO_SERVER_LATENCY: HistogramVec = register_histogram_vec_with_registry!(
         "submission_client_to_server_latency_us",
         "Latency of submission requests getting from client to server",

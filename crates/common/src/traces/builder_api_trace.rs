@@ -3,9 +3,10 @@ use std::sync::atomic::Ordering;
 use flux::{timing::Nanos, type_hash_derive::type_hash_lock};
 use flux_utils::ArrayStr;
 use flux_versioned_types::versioned_struct;
+use prometheus::Histogram;
 use serde::{Deserialize, Serialize};
 
-use crate::{RequestTimings, metrics::SUB_TRACE_LATENCY, utils::utcnow_ns};
+use crate::{RequestTimings, metrics::SUB_STEP_START_HANDLER, utils::utcnow_ns};
 
 versioned_struct!(SubmissionTrace =>
     #[derive(Default)]
@@ -27,7 +28,7 @@ versioned_struct!(SubmissionTrace =>
 impl SubmissionTrace {
     pub fn init_from_timings(timings: RequestTimings) -> Self {
         let read_body = timings.stats.finish_ns.load(Ordering::Relaxed);
-        record_submission_step_ns("start_handler", read_body, utcnow_ns());
+        record_submission_step_ns(&SUB_STEP_START_HANDLER, read_body, utcnow_ns());
         Self {
             receive_ns: Nanos(timings.on_receive_ns),
             read_body_ns: Nanos(read_body),
@@ -36,15 +37,13 @@ impl SubmissionTrace {
     }
 }
 
-pub fn record_submission_step(label: &str, duration: Nanos) {
-    let value = duration.0 as f64 / 1000.;
-    SUB_TRACE_LATENCY.with_label_values(&[label]).observe(value);
+pub fn record_submission_step(step: &Histogram, duration: Nanos) {
+    step.observe(duration.0 as f64 / 1000.);
 }
 
-pub fn record_submission_step_ns(label: &str, start: u64, end: u64) {
+pub fn record_submission_step_ns(step: &Histogram, start: u64, end: u64) {
     if end > start {
-        let value = (end - start) as f64 / 1000.;
-        SUB_TRACE_LATENCY.with_label_values(&[label]).observe(value);
+        step.observe((end - start) as f64 / 1000.);
     }
 }
 

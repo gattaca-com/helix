@@ -34,7 +34,8 @@ use helix_common::{
     chain_info::ChainInfo,
     local_cache::LocalCache,
     metrics::{
-        MERGE_SIM, STATE_TRANSITION_COUNT, STATE_TRANSITION_LATENCY, WORKER_QUEUE_LEN, WORKER_UTIL,
+        MERGE_SIM, STATE_TRANSITION_COUNT, STATE_TRANSITION_LATENCY, SUB_STEP_DECODED_LOOP,
+        SUB_STEP_RECV_LOOP, WORKER_QUEUE_LEN, WORKER_UTIL,
     },
     record_submission_step_ns,
     utils::utcnow_ns,
@@ -441,8 +442,8 @@ impl State {
                 trace!("finished processing");
                 drop(_guard);
                 let trace = &submission_data.submission_data.trace;
-                record_submission_step_ns("recv_loop", trace.receive_ns.0, loop_ns);
-                record_submission_step_ns("decoded_loop", trace.decoded_ns.0, loop_ns);
+                record_submission_step_ns(&SUB_STEP_RECV_LOOP, trace.receive_ns.0, loop_ns);
+                record_submission_step_ns(&SUB_STEP_DECODED_LOOP, trace.decoded_ns.0, loop_ns);
 
                 if let Some(state) = Self::maybe_start_broacasting(ctx, slot_data) {
                     *self = state;
