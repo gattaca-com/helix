@@ -264,14 +264,6 @@ impl DecoderTile {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(skip_all,
-        fields(
-        id = tracing::field::Empty,
-        slot = tracing::field::Empty,
-        builder_pubkey = tracing::field::Empty,
-        builder_id = tracing::field::Empty,
-        block_hash = tracing::field::Empty,
-    ))]
     #[timed]
     fn handle_block_submission(
         cache: &LocalCache,
@@ -343,7 +335,7 @@ impl DecoderTile {
             is_pessimistic: header.flags.pessimistic(),
         };
 
-        Ok((submission_data, tracing::Span::current()))
+        Ok((submission_data, tracing::Span::none()))
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]

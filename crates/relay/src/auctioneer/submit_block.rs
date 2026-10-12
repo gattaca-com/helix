@@ -162,17 +162,17 @@ impl<B: BidAdjustor> Context<B> {
             );
         }
 
-        // The fmt layer formats span fields when they are recorded, so this
-        // waits until the top bid and the builder's response are out.
-        let span = tracing::Span::current();
-        span.record("id", tracing::field::display(submission_id));
-        span.record("slot", submission.bid_trace().slot);
-        span.record("block_hash", tracing::field::display(submission.bid_trace().block_hash));
-        span.record(
-            "builder_pubkey",
-            tracing::field::display(submission.bid_trace().builder_pubkey),
+        // Created only once the top bid and the builder's response are out:
+        // the fmt layer formats every field when the span is built.
+        let span = tracing::info_span!(
+            "handle_block_submission",
+            id = %submission_id,
+            slot = submission.bid_trace().slot,
+            block_hash = %submission.bid_trace().block_hash,
+            builder_pubkey = %submission.bid_trace().builder_pubkey,
+            builder_id = %builder_info.builder_id(),
         );
-        span.record("builder_id", tracing::field::display(builder_info.builder_id()));
+        let _guard = span.enter();
 
         let req = ValidationRequest {
             priority: sim_priority(is_top_bid, is_optimistic),
