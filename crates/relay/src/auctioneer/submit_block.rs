@@ -69,7 +69,7 @@ impl<B: BidAdjustor> Context<B> {
                     return;
                 }
             };
-        record_submission_step("validated", start_val.elapsed());
+        let validated = start_val.elapsed();
         trace!("validated");
 
         let version = submission_data.version;
@@ -119,6 +119,7 @@ impl<B: BidAdjustor> Context<B> {
             (OptimisticVersion::NotOptimistic, beats_top_bid)
         };
         let is_optimistic = optimistic_version.is_optimistic();
+        record_submission_step("validated", validated);
 
         let (submission, maybe_tx_root) = match self.hydrate(submission_data.submission.clone()) {
             Ok(v) => v,

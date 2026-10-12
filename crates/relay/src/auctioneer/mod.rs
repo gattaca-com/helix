@@ -432,9 +432,6 @@ impl State {
             // submission
             (State::Sorting(slot_data), Event::Submission { submission_data }) => {
                 let loop_ns = utcnow_ns();
-                let trace = &submission_data.submission_data.trace;
-                record_submission_step_ns("recv_loop", trace.receive_ns.0, loop_ns);
-                record_submission_step_ns("decoded_loop", trace.decoded_ns.0, loop_ns);
 
                 let _guard = submission_data.span.enter();
                 trace!("received in auctioneer");
@@ -443,6 +440,9 @@ impl State {
 
                 trace!("finished processing");
                 drop(_guard);
+                let trace = &submission_data.submission_data.trace;
+                record_submission_step_ns("recv_loop", trace.receive_ns.0, loop_ns);
+                record_submission_step_ns("decoded_loop", trace.decoded_ns.0, loop_ns);
 
                 if let Some(state) = Self::maybe_start_broacasting(ctx, slot_data) {
                     *self = state;
