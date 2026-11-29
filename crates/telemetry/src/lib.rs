@@ -32,6 +32,21 @@ versioned_telemetry!(DecodedSubmission, persist = "Helix.Submission.Decoded" =>
         pub receive_ns: Nanos,
         pub read_body_ns: Nanos,
     }
+
+    /// Adds what the decode itself cost, all zero when migrated from V1.
+    #[derive(Default)]
+    #[type_hash_lock(hash = 1974029805190899609)]
+    DecodedSubmissionV2 {
+        add {
+            /// When a decoder picked the submission up, on the relay's clock:
+            /// later than `read_body_ns` by the time it waited for a decoder.
+            pub decode_start_ns: Nanos = Nanos(0),
+            /// From `decode_start_ns` until the decoded bid was ready to publish.
+            pub decode_ns: u32 = 0,
+            /// Size of the body as received, still compressed.
+            pub payload_bytes: u32 = 0
+        }
+    }
 );
 
 versioned_telemetry!(MergedBlockMsg, persist = "Helix.BlockMerge.Merged" =>
