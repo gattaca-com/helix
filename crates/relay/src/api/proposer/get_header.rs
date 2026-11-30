@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use alloy_primitives::{B256, U256};
 use axum::{
     Extension,
     extract::{ConnectInfo, Path},
@@ -20,8 +21,8 @@ use flux::{
     utils::ArrayStr,
 };
 use helix_common::{
-    GET_HEADER_REQUEST_CUTOFF_MS, GetHeaderTrace, RequestTimings, ValidatorPreferences,
-    api::proposer_api::GetHeaderParams,
+    GET_HEADER_REQUEST_CUTOFF_MS, GetHeaderTrace, RequestTimings,
+    api::{builder_api::BuilderGetValidatorsResponseEntry, proposer_api::GetHeaderParams},
     api_provider::{ApiProvider, TimingResult, header_ip_addr},
     chain_info::ChainInfo,
     decoder::{Encoding, HEADER_SSZ},
@@ -30,7 +31,7 @@ use helix_common::{
     spawn_tracked,
     utils::{extract_request_id, utcnow_ms, utcnow_ns},
 };
-use helix_types::{BuilderBid, ForkName, GetHeaderResponse, SignedBuilderBid};
+use helix_types::{BuilderBid, ForkName, GetHeaderResponse, SignedBuilderBid, Slot};
 use http::{
     HeaderValue,
     header::{CONTENT_TYPE, USER_AGENT},
@@ -45,6 +46,7 @@ use crate::{
         proposer::{CONSENSUS_VERSION_HEADER, error::ProposerApiError},
         router::Terminating,
     },
+    auctioneer::PayloadEntry,
     spine::messages::{GetHeaderServed, GetHeaderTimedOut, ProposerRequestKind},
 };
 
@@ -56,13 +58,16 @@ pub(super) struct ValidatedHeaderRequest {
     pub sleep_time: Option<Duration>,
     pub timeout_ms: Option<u64>,
     pub timeout_source: &'static str,
-    pub preferences: ValidatorPreferences,
     pub ip_addr: Option<IpAddr>,
 }
 
 impl<A: Api> ProposerApi<A> {
+    /// `head_slot` and `duty` are the chain's head and the duty of the slot after it, as
+    /// the housekeeper last announced them.
     pub(super) fn validate_header_request(
         &self,
+        head_slot: Slot,
+        duty: Option<&BuilderGetValidatorsResponseEntry>,
         params: &GetHeaderParams,
         headers: &HeaderMap,
         terminating: &AtomicBool,
@@ -71,7 +76,6 @@ impl<A: Api> ProposerApi<A> {
             return Err(ProposerApiError::ServiceUnavailableError);
         }
 
-        let (head_slot, duty) = self.curr_slot_info.slot_info();
         let bid_slot = head_slot.as_u64() + 1;
 
         if params.slot != bid_slot {
@@ -110,9 +114,131 @@ impl<A: Api> ProposerApi<A> {
             sleep_time,
             timeout_ms,
             timeout_source,
-            preferences: duty.entry.preferences,
             ip_addr,
         })
+    }
+
+    pub(super) fn timeout_guard(
+        &self,
+        params: &GetHeaderParams,
+        headers: &HeaderMap,
+        ip_addr: Option<IpAddr>,
+        sleep_time: Option<Duration>,
+        timeout_ms: Option<u64>,
+        timeout_source: &'static str,
+        receive_ns: u64,
+    ) -> TimeoutGuard<A> {
+        let mut timing_guard =
+            TimeoutGuard::<A>::new(ip_addr.map(|ip| (ip, self.api_provider.clone())));
+        timing_guard.timed_out = Some((
+            GetHeaderTimedOut {
+                slot: params.slot,
+                planned_hold_ms: sleep_time.map_or(0, |hold| hold.as_millis() as u64),
+                deadline_ms: timeout_ms.unwrap_or(0),
+                deadline_source: ArrayStr::from_str_truncate(timeout_source),
+                proposer_pubkey: params.pubkey,
+                proposer_ip: GetHeaderServed::ip_octets(ip_addr),
+                user_agent: headers
+                    .get(USER_AGENT)
+                    .and_then(|agent| agent.to_str().ok())
+                    .map(ArrayStr::from_str_truncate)
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+            Nanos(receive_ns),
+            self.header_timed_out.clone(),
+        ));
+        timing_guard
+    }
+
+    /// Records the bid as served and signs it for the proposer.
+    pub(super) fn serve_bid(
+        self: &Arc<Self>,
+        bid: PayloadEntry,
+        params: GetHeaderParams,
+        mut trace: GetHeaderTrace,
+        is_mev_boost: bool,
+        user_agent: Option<String>,
+        ip_addr: Option<IpAddr>,
+        peer: SocketAddr,
+        signed: Option<&mut SignedBidCache>,
+    ) -> (GetHeaderResponse, ForkName) {
+        let now_ns = utcnow_ns();
+        trace.best_bid_fetched = now_ns;
+        debug!(trace = ?trace, "best bid fetched");
+
+        let bid_block_hash = *bid.block_hash();
+        let value = *bid.value();
+        let ep = bid.execution_payload();
+        let builder_pubkey = *bid.bid_data_ref().builder_pubkey;
+        let proposer_fee_recipient = ep.fee_recipient;
+        let block_number = ep.block_number;
+        let extra_data = ep.extra_data.to_vec();
+
+        let served = GetHeaderServed {
+            slot: params.slot,
+            receive_ns: trace.receive,
+            best_bid_fetched_ns: trace.best_bid_fetched,
+            block_hash: bid_block_hash,
+            value,
+            builder_pubkey,
+            proposer_ip: GetHeaderServed::ip_octets(ip_addr),
+            is_mev_boost,
+            streamed: false,
+            proposer_pubkey: params.pubkey,
+            _pad: [0; 6],
+        };
+        self.api_provider.on_header_served(served, peer, &self.header_served);
+
+        self.db.save_get_header_call(
+            params,
+            bid_block_hash,
+            value,
+            trace,
+            is_mev_boost,
+            user_agent,
+            builder_pubkey,
+            proposer_fee_recipient,
+            block_number,
+            extra_data,
+        );
+
+        let fork = self.chain_info.fork_at_slot(params.slot.into());
+        let payload_and_blobs = bid.payload_and_blobs();
+        let bid_data = bid.bid_data_ref().to_owned();
+        let key = bid.receive_ns().map(|received| (bid_block_hash, value, received));
+        let signed_bid = match signed {
+            Some(cache) => cache.get_or_sign(key, || {
+                resign_builder_bid(bid.into_builder_bid_slow(), &self.signing_context, fork)
+            }),
+            None => resign_builder_bid(bid.into_builder_bid_slow(), &self.signing_context, fork),
+        };
+
+        if self.relay_config.gossip_payload_on_header && is_mev_boost {
+            let ip_gate =
+                ip_addr.map(|ip| self.ip_tracker.increment(params.slot, &ip)).unwrap_or_default();
+            let proposer_api = self.clone();
+            spawn_tracked!(
+                async move {
+                    info!("gossiping payload");
+                    proposer_api
+                        .gossip_payload(
+                            params.slot.into(),
+                            &params.pubkey,
+                            Cow::Owned(payload_and_blobs),
+                            fork,
+                            Cow::Owned(bid_data),
+                            ip_gate < proposer_api.relay_config.ip_frequency_threshold,
+                        )
+                        .await;
+                }
+                .in_current_span()
+            );
+        }
+
+        info!(block_hash =% bid_block_hash, ?value, "delivering bid");
+
+        (signed_bid, fork)
     }
 
     /// Retrieves the best bid header for the specified slot, parent hash, and public key.
@@ -155,34 +281,33 @@ impl<A: Api> ProposerApi<A> {
             timeout_source,
             ip_addr,
             ..
-        } = proposer_api.validate_header_request(&params, &headers, &terminating)?;
+        } = {
+            let (head_slot, duty) = proposer_api.curr_slot_info.slot_info();
+            let duty = duty.as_ref();
+            proposer_api.validate_header_request(
+                head_slot,
+                duty,
+                &params,
+                &headers,
+                &terminating,
+            )?
+        };
 
-        let mut trace = GetHeaderTrace {
+        let trace = GetHeaderTrace {
             receive: timings.on_receive_ns,
             validation_complete: validation_complete_ns,
             ..Default::default()
         };
 
-        let mut timing_guard =
-            TimeoutGuard::<A>::new(ip_addr.map(|ip| (ip, proposer_api.api_provider.clone())));
-        timing_guard.timed_out = Some((
-            GetHeaderTimedOut {
-                slot: params.slot,
-                planned_hold_ms: sleep_time.map_or(0, |hold| hold.as_millis() as u64),
-                deadline_ms: timeout_ms.unwrap_or(0),
-                deadline_source: ArrayStr::from_str_truncate(timeout_source),
-                proposer_pubkey: params.pubkey,
-                proposer_ip: GetHeaderServed::ip_octets(ip_addr),
-                user_agent: headers
-                    .get(USER_AGENT)
-                    .and_then(|agent| agent.to_str().ok())
-                    .map(ArrayStr::from_str_truncate)
-                    .unwrap_or_default(),
-                ..Default::default()
-            },
-            Nanos(timings.on_receive_ns),
-            proposer_api.header_timed_out.clone(),
-        ));
+        let mut timing_guard = proposer_api.timeout_guard(
+            &params,
+            &headers,
+            ip_addr,
+            sleep_time,
+            timeout_ms,
+            timeout_source,
+            timings.on_receive_ns,
+        );
 
         if let Some(sleep_time) = sleep_time {
             debug!(
@@ -215,75 +340,17 @@ impl<A: Api> ProposerApi<A> {
             }
         };
 
-        let now_ns = utcnow_ns();
-        trace.best_bid_fetched = now_ns;
-        debug!(trace = ?trace, "best bid fetched");
-
-        let bid_block_hash = *bid.block_hash();
-        let value = *bid.value();
-        let ep = bid.execution_payload();
-        let builder_pubkey = *bid.bid_data_ref().builder_pubkey;
-        let proposer_fee_recipient = ep.fee_recipient;
-        let block_number = ep.block_number;
-        let extra_data = ep.extra_data.to_vec();
-
-        let served = GetHeaderServed {
-            slot: params.slot,
-            receive_ns: trace.receive,
-            best_bid_fetched_ns: trace.best_bid_fetched,
-            block_hash: bid_block_hash,
-            value,
-            builder_pubkey,
-            proposer_ip: GetHeaderServed::ip_octets(ip_addr),
-            is_mev_boost,
-            streamed: false,
-            proposer_pubkey: params.pubkey,
-            _pad: [0; 6],
-        };
-        proposer_api.api_provider.on_header_served(served, peer, &proposer_api.header_served);
-
-        proposer_api.db.save_get_header_call(
+        // Signed per request here: requests run in parallel and share no state.
+        let (signed_bid, fork) = proposer_api.serve_bid(
+            bid,
             params,
-            bid_block_hash,
-            value,
             trace,
             is_mev_boost,
             user_agent,
-            builder_pubkey,
-            proposer_fee_recipient,
-            block_number,
-            extra_data,
+            ip_addr,
+            peer,
+            None,
         );
-
-        let fork = proposer_api.chain_info.fork_at_slot(params.slot.into());
-        let payload_and_blobs = bid.payload_and_blobs();
-        let bid_data = bid.bid_data_ref().to_owned();
-        let bid = bid.into_builder_bid_slow();
-        let signed_bid = resign_builder_bid(bid, &proposer_api.signing_context, fork);
-
-        if proposer_api.relay_config.gossip_payload_on_header && is_mev_boost {
-            let ip_gate = ip_addr
-                .map(|ip| proposer_api.ip_tracker.increment(params.slot, &ip))
-                .unwrap_or_default();
-            spawn_tracked!(
-                async move {
-                    info!("gossiping payload");
-                    proposer_api
-                        .gossip_payload(
-                            params.slot.into(),
-                            &params.pubkey,
-                            Cow::Owned(payload_and_blobs),
-                            fork,
-                            Cow::Owned(bid_data),
-                            ip_gate < proposer_api.relay_config.ip_frequency_threshold,
-                        )
-                        .await;
-                }
-                .in_current_span()
-            );
-        }
-
-        info!(block_hash =% bid_block_hash, ?value, "delivering bid");
 
         timing_guard.done_fetch = true;
 
@@ -307,12 +374,43 @@ impl<A: Api> ProposerApi<A> {
     }
 }
 
-struct TimeoutGuard<A: Api> {
-    done_sleep: bool,
-    done_fetch: bool,
+/// What tells one stored bid from another: its block hash, its value and when its
+/// submission arrived. A builder can send a block hash again with a different body, which
+/// replaces the stored bid; the arrival time tells the two apart.
+type SignedBidKey = (B256, U256, u64);
+
+/// The bid signed last. Callers released together are mostly served the same bid, and
+/// building its header and signing it is most of what an answer costs.
+#[derive(Default)]
+pub(super) struct SignedBidCache(Option<(SignedBidKey, GetHeaderResponse)>);
+
+impl SignedBidCache {
+    /// `key` is `None` for a gossiped or merged bid: a merge can be replaced under its
+    /// block hash and nothing tells the two apart, so those are signed every time.
+    fn get_or_sign(
+        &mut self,
+        key: Option<SignedBidKey>,
+        sign: impl FnOnce() -> GetHeaderResponse,
+    ) -> GetHeaderResponse {
+        let Some(key) = key else { return sign() };
+        match &self.0 {
+            Some((of, signed)) if *of == key => signed.clone(),
+            _ => {
+                let signed = sign();
+                self.0 = Some((key, signed.clone()));
+                signed
+            }
+        }
+    }
+}
+
+pub(super) struct TimeoutGuard<A: Api> {
+    pub(super) done_sleep: bool,
+    pub(super) done_fetch: bool,
     started: Instant,
     reporter: Option<(IpAddr, Arc<A::ApiProvider>)>,
-    timed_out: Option<(GetHeaderTimedOut, Nanos, Arc<StandaloneProducer<GetHeaderTimedOut>>)>,
+    pub(super) timed_out:
+        Option<(GetHeaderTimedOut, Nanos, Arc<StandaloneProducer<GetHeaderTimedOut>>)>,
 }
 
 impl<A: Api> TimeoutGuard<A> {
@@ -433,6 +531,37 @@ mod tests {
         let root = SigningData { object_root, domain }.tree_hash_root();
         let signature = BlsSignature::deserialize(signed.signature.as_slice()).unwrap();
         assert!(signature.verify(&signing.keypair.pk, root));
+    }
+
+    #[test]
+    fn a_bid_is_signed_again_when_its_hash_value_or_submission_changes() {
+        let mut cache = SignedBidCache::default();
+        let mut signings = 0;
+        let mut serve = |hash: B256, value: u64, received: Option<u64>| {
+            cache.get_or_sign(received.map(|at| (hash, U256::from(value), at)), || {
+                signings += 1;
+                let mut bid = BuilderBid::test_random();
+                bid.value = U256::from(value);
+                GetHeaderResponse {
+                    version: ForkName::Fulu,
+                    metadata: Default::default(),
+                    data: SignedBuilderBid { message: bid, signature: Default::default() },
+                }
+            })
+        };
+        let (a, b) = (B256::repeat_byte(1), B256::repeat_byte(2));
+
+        let first = serve(a, 7, Some(1));
+        assert_eq!(serve(a, 7, Some(1)).data, first.data, "the same bid is served as signed");
+        // The same block hash and value sent again: a body that may differ.
+        assert_ne!(serve(a, 7, Some(2)).data, first.data);
+        assert_eq!(serve(a, 8, Some(2)).data.message.value, U256::from(8));
+        assert_eq!(serve(b, 8, Some(2)).data.message.value, U256::from(8));
+        // No arrival time, nothing to tell a replacement by: signed every time.
+        serve(b, 8, None);
+        serve(b, 8, None);
+        assert_eq!(serve(b, 8, Some(2)).data.message.value, U256::from(8), "and still cached");
+        assert_eq!(signings, 6);
     }
 
     #[test]
