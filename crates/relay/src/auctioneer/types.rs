@@ -75,6 +75,7 @@ impl SubmissionRef {
 }
 
 /// Where the auctioneer sends its answer to a proposer request.
+#[repr(u8)]
 pub enum Reply<T> {
     /// A handler waiting on the async runtime.
     Task(oneshot::Sender<T>),

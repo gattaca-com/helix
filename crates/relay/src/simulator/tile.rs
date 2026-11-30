@@ -83,6 +83,7 @@ pub struct SimulatorTile {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Route {
     Rpc,
     Ssz,
@@ -120,6 +121,7 @@ struct InFlight {
 
 // Stored inline; boxing would add a heap alloc on the hot path.
 #[allow(clippy::large_enum_variant)]
+#[repr(u8)]
 enum Work {
     Sync,
     Validate(Validation),
@@ -456,7 +458,11 @@ impl SimulatorTile {
                 HttpEvent::Connected { token } if !connected.contains(&token) => {
                     connected.push(token)
                 }
-                HttpEvent::Disconnected { token } => connected.retain(|live| *live != token),
+                HttpEvent::Disconnected { token } => {
+                    if let Some(i) = connected.iter().position(|live| *live == token) {
+                        connected.swap_remove(i);
+                    }
+                }
                 _ => {}
             }
             let Some((request, outcome)) = event.outcome(pool) else { return };

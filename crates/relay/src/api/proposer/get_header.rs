@@ -207,10 +207,11 @@ impl<A: Api> ProposerApi<A> {
         let payload_and_blobs = bid.payload_and_blobs();
         let bid_data = bid.bid_data_ref().to_owned();
         let key = bid.receive_ns().map(|received| (bid_block_hash, value, received));
-        let sign = || resign_builder_bid(bid.into_builder_bid_slow(), &self.signing_context, fork);
         let signed_bid = match signed {
-            Some(cache) => cache.get_or_sign(key, sign),
-            None => sign(),
+            Some(cache) => cache.get_or_sign(key, || {
+                resign_builder_bid(bid.into_builder_bid_slow(), &self.signing_context, fork)
+            }),
+            None => resign_builder_bid(bid.into_builder_bid_slow(), &self.signing_context, fork),
         };
 
         if self.relay_config.gossip_payload_on_header && is_mev_boost {

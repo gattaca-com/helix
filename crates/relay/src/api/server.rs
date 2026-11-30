@@ -8,7 +8,7 @@ use std::{
 
 use flux_network::{
     Network, Token,
-    http::{HttpEvent, HttpNetwork, HttpRequest},
+    http::{HttpEvent, HttpNetwork},
 };
 use governor::{
     DefaultKeyedRateLimiter, Quota, RateLimiter,
@@ -149,7 +149,15 @@ impl ApiServer {
             HttpEvent::Request { token, request } => {
                 let received_ns = utcnow_ns();
                 let Some(peer) = peers.get(&token).copied() else { return };
-                let mut headers = header_map(&request);
+                let mut headers = HeaderMap::with_capacity(request.headers.len());
+                for header in request.headers {
+                    if let (Ok(name), Ok(value)) = (
+                        HeaderName::from_bytes(header.name.as_bytes()),
+                        HeaderValue::from_bytes(header.value),
+                    ) {
+                        headers.append(name, value);
+                    }
+                }
                 let request_id = headers
                     .get(X_REQUEST_ID)
                     .filter(|id| id.to_str().is_ok())
@@ -248,42 +256,28 @@ impl ApiServer {
     }
 }
 
-fn header_map(request: &HttpRequest<'_>) -> HeaderMap {
-    let mut headers = HeaderMap::with_capacity(request.headers.len());
-    for header in request.headers {
-        if let (Ok(name), Ok(value)) =
-            (HeaderName::from_bytes(header.name.as_bytes()), HeaderValue::from_bytes(header.value))
-        {
-            headers.append(name, value);
-        }
-    }
-    headers
-}
-
 /// The address a rate limit is keyed on: the caller a proxy names, else the socket peer.
 fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
-    let named = |name: &str| headers.get(name)?.to_str().ok();
-    named("x-forwarded-for")
-        .and_then(|list| list.split(',').find_map(|ip| ip.trim().parse().ok()))
-        .or_else(|| named("x-real-ip")?.trim().parse().ok())
+    headers
+        .get("x-forwarded-for")
+        .and_then(|list| list.to_str().ok()?.split(',').find_map(|ip| ip.trim().parse().ok()))
+        .or_else(|| headers.get("x-real-ip")?.to_str().ok()?.trim().parse().ok())
         .or_else(|| {
             let lines = headers.get_all("forwarded").iter().filter_map(|line| line.to_str().ok());
-            lines.flat_map(|line| line.split([',', ';'])).find_map(forwarded_for)
+            // A `for=` part names the caller, with or without a port.
+            lines.flat_map(|line| line.split([',', ';'])).find_map(|part| {
+                let (name, node) = part.trim().split_once('=')?;
+                if !name.eq_ignore_ascii_case("for") {
+                    return None;
+                }
+                let node = node.trim_matches('"');
+                node.parse::<SocketAddr>()
+                    .map(|addr| addr.ip())
+                    .or_else(|_| node.trim_matches(['[', ']']).parse())
+                    .ok()
+            })
         })
         .unwrap_or(peer.ip())
-}
-
-/// The address in one `for=` part of a `Forwarded` header, with or without a port.
-fn forwarded_for(part: &str) -> Option<IpAddr> {
-    let (name, node) = part.trim().split_once('=')?;
-    if !name.eq_ignore_ascii_case("for") {
-        return None;
-    }
-    let node = node.trim_matches('"');
-    node.parse::<SocketAddr>()
-        .map(|addr| addr.ip())
-        .or_else(|_| node.trim_matches(['[', ']']).parse())
-        .ok()
 }
 
 #[cfg(test)]

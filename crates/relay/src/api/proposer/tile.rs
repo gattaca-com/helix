@@ -152,10 +152,16 @@ impl<A: Api> ProposerApiTile<A> {
     }
 
     fn on_get_header(&mut self, request: Inbound) {
-        let Some(params) = parse_header_params(&request.params) else {
+        let mut segments = request.params.split('/');
+        let (Some(Ok(slot)), Some(Ok(parent_hash)), Some(Ok(pubkey))) = (
+            segments.next().map(str::parse),
+            segments.next().map(str::parse),
+            segments.next().map(str::parse),
+        ) else {
             self.server.respond_text(request.responder, 400, "Invalid URL");
             return;
         };
+        let params = GetHeaderParams { slot, parent_hash, pubkey };
         let span = info_span!(
             "get_header",
             id = request.responder.request_id.to_str().unwrap_or_default(),
@@ -410,12 +416,4 @@ impl<A: Api> Tile<HelixSpine> for ProposerApiTile<A> {
             std::mem::forget(pending.guard);
         }
     }
-}
-
-fn parse_header_params(params: &str) -> Option<GetHeaderParams> {
-    let mut segments = params.split('/');
-    let slot = segments.next()?.parse().ok()?;
-    let parent_hash = segments.next()?.parse().ok()?;
-    let pubkey = segments.next()?.parse().ok()?;
-    Some(GetHeaderParams { slot, parent_hash, pubkey })
 }
