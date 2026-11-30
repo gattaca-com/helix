@@ -76,6 +76,13 @@ impl Lane {
     }
 }
 
+/// What one decode took, carried from the read to the publish.
+#[derive(Clone, Copy)]
+struct DecodeCost {
+    start_ns: u64,
+    payload_bytes: u32,
+}
+
 impl Borrow<NewBidSubmission> for NewTcpBidSubmission {
     fn borrow(&self) -> &NewBidSubmission {
         &self.inner
@@ -127,7 +134,8 @@ impl DecoderTile {
             |msg: &InternalMessage<T>, dcache_payload, _| {
                 let new_bid: &NewBidSubmission = (**msg).borrow();
                 let payload = &dcache_payload[new_bid.payload_offset..];
-                DecoderTile::handle_block_submission(
+                let decode_start_ns = utcnow_ns();
+                let result = DecoderTile::handle_block_submission(
                     &self.cache,
                     &self.chain_info,
                     &self.config,
@@ -138,16 +146,22 @@ impl DecoderTile {
                     new_bid.trace,
                     new_bid.expected_pubkey(),
                     self.bid_slot,
-                )
+                    decode_start_ns,
+                );
+                (result, DecodeCost {
+                    start_ns: decode_start_ns,
+                    payload_bytes: payload.len() as u32,
+                })
             },
             |res, producers| match res {
-                DCacheRead::Ok((msg, result)) => {
+                DCacheRead::Ok((msg, (result, cost))) => {
                     let new_bid: &NewBidSubmission = (*msg).borrow();
                     self.record_decode_result(&result, new_bid.expected_pubkey());
                     Self::handle_result(
                         &self.decoded,
                         &self.future_results,
                         result,
+                        cost,
                         new_bid.header.submission_id,
                         new_bid.submission_ref,
                         producers,
@@ -270,8 +284,9 @@ impl DecoderTile {
         mut trace: SubmissionTrace,
         expected_pubkey: Option<&BlsPublicKeyBytes>,
         bid_slot: u64,
+        decode_start_ns: u64,
     ) -> Result<(SubmissionData, tracing::Span), BuilderApiError> {
-        record_submission_step_ns("recv_worker", trace.receive_ns.0, utcnow_ns());
+        record_submission_step_ns("recv_worker", trace.receive_ns.0, decode_start_ns);
         trace!("received by worker");
         let (
             submission,
@@ -448,6 +463,7 @@ impl DecoderTile {
         decoded: &SharedVector<SubmissionDataWithSpan>,
         future_results: &Arc<SharedVector<FutureBidSubmissionResult>>,
         result: Result<(SubmissionData, tracing::Span), BuilderApiError>,
+        cost: DecodeCost,
         submission_id: Uuid,
         submission_ref: SubmissionRef,
         producers: &mut HelixSpineProducers,
@@ -463,11 +479,18 @@ impl DecoderTile {
                     is_dehydrated: submission.decoder_params.is_dehydrated,
                     receive_ns: submission.trace.receive_ns,
                     read_body_ns: submission.trace.read_body_ns,
+                    decode_start_ns: Nanos(cost.start_ns),
+                    payload_bytes: cost.payload_bytes,
                     ..Default::default()
                 };
                 let decoded_submission_id =
                     decoded.push(SubmissionDataWithSpan { submission_data: submission, span });
-                producers.produce(DecodedSubmission { decoded_submission_id, ..decoded_msg });
+                let decode_ns = utcnow_ns().saturating_sub(cost.start_ns) as u32;
+                producers.produce(DecodedSubmission {
+                    decoded_submission_id,
+                    decode_ns,
+                    ..decoded_msg
+                });
             }
             Err(e) => {
                 send_submission_result(
