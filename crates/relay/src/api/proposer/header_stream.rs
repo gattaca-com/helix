@@ -35,6 +35,7 @@ use super::{
 };
 use crate::{
     api::{Api, router::Terminating},
+    auctioneer::PayloadEntry,
     spine::messages::GetHeaderServed,
 };
 
@@ -140,6 +141,68 @@ impl<A: Api> ProposerApi<A> {
     }
 }
 
+impl<A: Api> ProposerApi<A> {
+    /// Records the bid as streamed and frames it, signed, for the proposer.
+    pub(super) fn stream_bid(
+        &self,
+        bid: PayloadEntry,
+        params: GetHeaderParams,
+        fork: ForkName,
+        mut trace: GetHeaderTrace,
+        is_mev_boost: bool,
+        user_agent: Option<String>,
+        ip_addr: Option<IpAddr>,
+        peer: SocketAddr,
+    ) -> Vec<u8> {
+        trace.best_bid_fetched = utcnow_ns();
+
+        let block_hash = *bid.block_hash();
+        let value = *bid.value();
+        let ep = bid.execution_payload();
+        let proposer_fee_recipient = ep.fee_recipient;
+        let block_number = ep.block_number;
+        let extra_data = ep.extra_data.to_vec();
+        let builder_pubkey = *bid.bid_data_ref().builder_pubkey;
+
+        // TODO: time these
+        let signed_bid = resign_builder_bid(bid.into_builder_bid_slow(), &self.signing_context, fork);
+        let frame = build_frame(fork, &signed_bid.data);
+
+        info!(%block_hash, ?value, "streamed bid");
+
+        let served = GetHeaderServed {
+            slot: params.slot,
+            receive_ns: trace.receive,
+            best_bid_fetched_ns: trace.best_bid_fetched,
+            block_hash,
+            value,
+            builder_pubkey,
+            proposer_ip: GetHeaderServed::ip_octets(ip_addr),
+            is_mev_boost,
+            streamed: true,
+            proposer_pubkey: params.pubkey,
+            _pad: [0; 6],
+        };
+        self.api_provider.on_header_served(served, peer, &self.header_served);
+
+        // TODO: we might want to save these separately with less data?
+        self.db.save_get_header_call(
+            params,
+            block_hash,
+            value,
+            trace,
+            is_mev_boost,
+            user_agent,
+            builder_pubkey,
+            proposer_fee_recipient,
+            block_number,
+            extra_data,
+        );
+
+        frame
+    }
+}
+
 /// Per-connection state, moved into the task that owns the upgraded socket.
 struct HeaderStream<A: Api> {
     api: Arc<ProposerApi<A>>,
@@ -224,55 +287,20 @@ impl<A: Api> HeaderStream<A> {
             return SendResult::Skipped;
         }
 
-        let mut trace = self.trace;
-        trace.best_bid_fetched = utcnow_ns();
-
-        let ep = bid.execution_payload();
-        let proposer_fee_recipient = ep.fee_recipient;
-        let block_number = ep.block_number;
-        let extra_data = ep.extra_data.to_vec();
-        let builder_pubkey = *bid.bid_data_ref().builder_pubkey;
-
-        // TODO: time these
-        let signed_bid =
-            resign_builder_bid(bid.into_builder_bid_slow(), &self.api.signing_context, self.fork);
-
-        let frame = build_frame(self.fork, &signed_bid.data);
+        let frame = self.api.stream_bid(
+            bid,
+            self.params,
+            self.fork,
+            self.trace,
+            self.is_mev_boost,
+            self.user_agent.clone(),
+            self.ip_addr,
+            self.peer,
+        );
         if let Err(err) = socket.send(Message::binary(frame)).await {
             debug!(%err, "failed to send bid");
             return SendResult::Closed;
         }
-
-        info!(%block_hash, ?value, "streamed bid");
-
-        let served = GetHeaderServed {
-            slot: self.params.slot,
-            receive_ns: trace.receive,
-            best_bid_fetched_ns: trace.best_bid_fetched,
-            block_hash,
-            value,
-            builder_pubkey,
-            proposer_ip: GetHeaderServed::ip_octets(self.ip_addr),
-            is_mev_boost: self.is_mev_boost,
-            streamed: true,
-            proposer_pubkey: self.params.pubkey,
-            _pad: [0; 6],
-        };
-        self.api.api_provider.on_header_served(served, self.peer, &self.api.header_served);
-
-        // TODO: we might want to save these separately with less data?
-        self.api.db.save_get_header_call(
-            self.params,
-            block_hash,
-            value,
-            trace,
-            self.is_mev_boost,
-            self.user_agent.clone(),
-            builder_pubkey,
-            proposer_fee_recipient,
-            block_number,
-            extra_data,
-        );
 
         SendResult::Bid
     }
