@@ -387,7 +387,7 @@ pub(super) struct SignedBidCache(Option<(SignedBidKey, GetHeaderResponse)>);
 impl SignedBidCache {
     /// `key` is `None` for a gossiped or merged bid: a merge can be replaced under its
     /// block hash and nothing tells the two apart, so those are signed every time.
-    fn get_or_sign(
+    pub(super) fn get_or_sign(
         &mut self,
         key: Option<SignedBidKey>,
         sign: impl FnOnce() -> GetHeaderResponse,
