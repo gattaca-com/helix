@@ -97,6 +97,7 @@ fn main() -> eyre::Result<()> {
             simulation_config.validation_window,
             disallow.clone(),
             simulation_config.max_concurrent_validations,
+            simulation_config.tx_reuse_sessions,
             simulation_config.clickhouse.as_ref().map(|clickhouse| {
                 Arc::new(TxSimSink::new(
                     &format!("http://{}", clickhouse.addr),

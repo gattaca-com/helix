@@ -150,6 +150,10 @@ impl KeyTable {
         Ok(id)
     }
 
+    pub fn deployed_code(&self, code_hash: H256) -> Option<&Code> {
+        self.deployed_codes.get(&code_hash)
+    }
+
     pub fn find_account(&self, address: Address) -> Option<u32> {
         self.account_ids.get(&address).copied()
     }
@@ -379,6 +383,26 @@ impl BlockState {
             }
         }
         Ok(())
+    }
+
+    pub fn changed_accounts<'a>(
+        &'a self,
+        keys: &'a KeyTable,
+    ) -> impl Iterator<Item = (u32, Account)> + 'a {
+        self.accounts.written.iter().filter_map(move |&id| {
+            let value = self.accounts.values[id as usize].1;
+            (keys.parent_account(id).1 != value).then_some((id, value))
+        })
+    }
+
+    pub fn changed_slots<'a>(
+        &'a self,
+        keys: &'a KeyTable,
+    ) -> impl Iterator<Item = (u32, U256)> + 'a {
+        self.slots.written.iter().filter_map(move |&id| {
+            let value = self.slots.values[id as usize].1;
+            (keys.parent_slot(id).2 != value).then_some((id, value))
+        })
     }
 
     pub fn accounts_diff<'a>(

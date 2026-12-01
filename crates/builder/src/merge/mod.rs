@@ -1,6 +1,6 @@
 mod bal;
 mod block;
-mod effects;
+pub mod effects;
 mod keccak;
 mod lists;
 mod payment;
@@ -8,7 +8,7 @@ mod pool;
 pub mod record;
 mod rlp;
 mod root;
-mod state;
+pub mod state;
 #[cfg(test)]
 mod tests;
 mod trie;

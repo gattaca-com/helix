@@ -2,6 +2,7 @@ mod blob_cache;
 pub mod error;
 mod merkle;
 mod parent_state;
+mod reuse;
 pub mod server;
 #[cfg(test)]
 mod server_tests;
@@ -51,6 +52,7 @@ use crate::{
         error::ValidationError,
         merkle::{MerklePools, UpdateStream},
         parent_state::ParentStateCache,
+        reuse::Sessions,
     },
 };
 
@@ -80,6 +82,7 @@ pub struct BlockValidator {
     blob_cache: Arc<BlobCache>,
     parent_state: Arc<ParentStateCache>,
     merkle_pools: Arc<MerklePools>,
+    reuse: Arc<Sessions>,
     tx_sink: Option<Arc<TxSimSink>>,
 }
 
@@ -90,6 +93,7 @@ impl BlockValidator {
         validation_window: u64,
         disallow: Arc<FxDashSet<alloy_primitives::Address>>,
         merkle_pools: usize,
+        reuse_sessions: usize,
         tx_sink: Option<Arc<TxSimSink>>,
     ) -> Self {
         let merkle_pools = Arc::new(MerklePools::new(&store, merkle_pools));
@@ -101,6 +105,7 @@ impl BlockValidator {
             blob_cache: Arc::default(),
             parent_state: Arc::default(),
             merkle_pools,
+            reuse: Arc::new(Sessions::new(reuse_sessions)),
             tx_sink,
         }
     }
@@ -141,7 +146,7 @@ impl BlockValidator {
         let t = Instant::now();
         self.validate_blobs_bundle(&prepared.block, blobs)?;
         metrics::sim_lap("blobs", t);
-        let executed = self.execute(prepared)?;
+        let executed = self.execute(prepared, true)?;
         let mut t = Instant::now();
         if apply_blacklist {
             self.ensure_not_blacklisted(&executed, message)?;
@@ -172,7 +177,7 @@ impl BlockValidator {
         let t = Instant::now();
         self.validate_blobs_bundle(&prepared.block, blobs)?;
         metrics::sim_lap("blobs", t);
-        let executed = self.execute(prepared)?;
+        let executed = self.execute(prepared, false)?;
         let mut t = Instant::now();
         if apply_blacklist {
             self.ensure_not_blacklisted(&executed, message)?;
@@ -291,9 +296,14 @@ impl BlockValidator {
 
     /// Executes against the parent state and checks the header against what
     /// execution produced. Writes nothing to the store.
-    pub fn execute(&self, prepared: PreparedBlock) -> Result<ExecutedBlock, ValidationError> {
+    pub fn execute(
+        &self,
+        prepared: PreparedBlock,
+        reuse: bool,
+    ) -> Result<ExecutedBlock, ValidationError> {
         let PreparedBlock { block, parent_header } = prepared;
-        let (receipts, tx_details, account_updates) = self.run_block(&block, &parent_header)?;
+        let (receipts, tx_details, account_updates) =
+            self.run_block(&block, &parent_header, reuse)?;
         Ok(ExecutedBlock { block, parent_header, receipts, account_updates, tx_details })
     }
 
@@ -301,6 +311,7 @@ impl BlockValidator {
         &self,
         block: &Block,
         parent_header: &BlockHeader,
+        reuse: bool,
     ) -> Result<BlockOutputs, ValidationError> {
         let chain_config = self.store.get_chain_config();
 
@@ -321,13 +332,20 @@ impl BlockValidator {
             .map_err(|e| ValidationError::Execution(e.to_string()))?;
         let mut vm = new_evm(&BlockchainType::L1, vm_db)
             .map_err(|e| ValidationError::Execution(e.to_string()))?;
+        let is_amsterdam = chain_config.is_amsterdam_activated(block.header.timestamp);
+        let mut session = match reuse && !is_amsterdam {
+            true => {
+                self.reuse.checkout(block.header.coinbase, block.header.parent_hash, &parent_reads)
+            }
+            false => None,
+        };
+        let reusing = session.is_some();
         vm.db.store = parent_reads;
         metrics::sim_lap("vm_setup", t);
 
-        let is_amsterdam = chain_config.is_amsterdam_activated(block.header.timestamp);
-        let merkle_pool = if is_amsterdam { None } else { self.merkle_pools.checkout() };
+        let merkle_pool = if is_amsterdam || reusing { None } else { self.merkle_pools.checkout() };
         let queue_length = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
+        let ran = std::thread::scope(|scope| {
             let (mut stream, merkleizer) = merkle_pool
                 .as_ref()
                 .map(|pool| {
@@ -340,11 +358,17 @@ impl BlockValidator {
                 })
                 .unzip();
 
+            let session = session.as_mut().and_then(|guard| guard.as_mut());
+            let mut reused_updates = None;
             let (receipts, requests, gas_used, tx_details, bal) = if is_amsterdam {
                 let (result, bal) = vm
                     .execute_block(block)
                     .map_err(|e| ValidationError::Execution(e.to_string()))?;
                 (result.receipts, result.requests, result.block_gas_used, Vec::new(), bal)
+            } else if let Some(session) = session {
+                let (receipts, requests, gas_used, tx_details, updates) = session.execute(block)?;
+                reused_updates = Some(updates);
+                (receipts, requests, gas_used, tx_details, None)
             } else {
                 let (receipts, tx_details, gas_used) =
                     Self::execute_transactions(&mut vm, block, stream.as_mut())?;
@@ -366,10 +390,13 @@ impl BlockValidator {
                     stream.flush(&mut vm)?;
                     None
                 }
-                None => Some(
-                    vm.get_state_transitions()
-                        .map_err(|e| ValidationError::Execution(e.to_string()))?,
-                ),
+                None => match reused_updates.take() {
+                    Some(updates) => Some(updates),
+                    None => Some(
+                        vm.get_state_transitions()
+                            .map_err(|e| ValidationError::Execution(e.to_string()))?,
+                    ),
+                },
             };
             let t = metrics::sim_lap("state_transitions", t);
 
@@ -432,7 +459,13 @@ impl BlockValidator {
             }
 
             Ok((receipts, tx_details, account_updates))
-        })
+        });
+        if reusing && ran.is_err() {
+            drop(session);
+            metrics::sim_tx_reuse_fallback();
+            return self.run_block(block, parent_header, false);
+        }
+        ran
     }
 
     /// The transaction loop of ethrex's `execute_block`, reading the coinbase
