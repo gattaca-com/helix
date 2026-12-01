@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use alloy_primitives::{B256, U256};
 use crossbeam_channel::{Receiver, Sender};
 use flux::{spine::SpineAdapter, tile::Tile, timing::Repeater};
 use flux_network::Token;
@@ -19,14 +20,15 @@ use helix_common::{
     decoder::{Encoding, HEADER_SSZ},
     utils::extract_request_id,
 };
-use helix_types::Slot;
+use helix_types::{ForkName, Slot};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ssz::Encode;
-use tracing::{debug, error, info_span};
+use tracing::{debug, error, info, info_span, trace};
 
 use super::{
     CONSENSUS_VERSION_HEADER, ProposerApi, ProposerApiError,
     get_header::{SignedBidCache, TimeoutGuard},
+    header_stream::AdmittedStream,
 };
 use crate::{
     HelixSpine,
@@ -71,6 +73,54 @@ struct PendingHeader<A: Api> {
     span: tracing::Span,
 }
 
+/// An open header stream. It asks the auctioneer for the best bid every `interval` from
+/// `next_ask` until `end`, and sends each bid that differs from the one before.
+struct HeaderStream {
+    token: Token,
+    params: GetHeaderParams,
+    fork: ForkName,
+    is_mev_boost: bool,
+    user_agent: Option<String>,
+    ip_addr: Option<IpAddr>,
+    peer: SocketAddr,
+    trace: GetHeaderTrace,
+    next_ask: Instant,
+    /// Whether the auctioneer's answer is awaited. The next ask waits for it, however
+    /// late it comes.
+    asked: bool,
+    end: Instant,
+    interval: Duration,
+    last_sent: Option<(B256, U256)>,
+    delivered: usize,
+    span: tracing::Span,
+}
+
+#[derive(Debug, PartialEq)]
+enum Due {
+    Ask,
+    End,
+    Nothing,
+}
+
+impl HeaderStream {
+    /// What the stream is due at `now`. An ask sets the time of the one after it.
+    fn due(&mut self, now: Instant) -> Due {
+        if now >= self.end {
+            return Due::End;
+        }
+        if self.asked || now < self.next_ask {
+            return Due::Nothing;
+        }
+        // An ask that comes late, held up by the answer before it, does not bring the
+        // ones after it closer together.
+        self.next_ask += self.interval;
+        if self.next_ask <= now {
+            self.next_ask = now + self.interval;
+        }
+        Due::Ask
+    }
+}
+
 /// Serves the proposer API without the async runtime.
 pub struct ProposerApiTile<A: Api> {
     server: ApiServer,
@@ -90,6 +140,11 @@ pub struct ProposerApiTile<A: Api> {
     /// When each request times out, in arrival order, which is also the order they fall
     /// due in. An entry outlives a request answered or dropped before then.
     timeouts: VecDeque<(Instant, u64)>,
+    streams: FxHashMap<u64, HeaderStream>,
+    /// When to look at each stream next, earliest first: at its next ask, or at its end
+    /// while an answer is awaited. A stream always has an entry, and may have stale ones
+    /// besides, which outlive it too.
+    stream_wakes: BinaryHeap<Reverse<(Instant, u64)>>,
     /// The connections closed this turn, kept for its allocation.
     closed_now: FxHashSet<Token>,
     request_timeout: Duration,
@@ -104,16 +159,18 @@ pub struct ProposerApiTile<A: Api> {
 impl<A: Api> ProposerApiTile<A> {
     pub fn new(
         addrs: &[SocketAddr],
+        stream_addrs: &[SocketAddr],
         config: &RouterConfig,
         api: Arc<ProposerApi<A>>,
         terminating: Arc<AtomicBool>,
         slot_events: Arc<SharedVector<SlotUpdate>>,
     ) -> Self {
-        let served = [(Route::Status, "GET"), (Route::GetHeader, "GET")];
+        let served =
+            [(Route::Status, "GET"), (Route::GetHeader, "GET"), (Route::HeaderStream, "GET")];
         // Unbounded, but it never holds more than one answer per pending request.
         let (bids_tx, bids_rx) = crossbeam_channel::unbounded();
         Self {
-            server: ApiServer::new("proposer_api", addrs, config, &served),
+            server: ApiServer::new("proposer_api", addrs, stream_addrs, config, &served),
             requests: Vec::new(),
             closed: Vec::new(),
             api,
@@ -124,6 +181,8 @@ impl<A: Api> ProposerApiTile<A> {
             headers: FxHashMap::default(),
             holds: BinaryHeap::new(),
             timeouts: VecDeque::new(),
+            streams: FxHashMap::default(),
+            stream_wakes: BinaryHeap::new(),
             closed_now: FxHashSet::default(),
             request_timeout: API_REQUEST_TIMEOUT,
             prune: Repeater::every(flux::timing::Duration::from_secs(LIMITER_PRUNE_INTERVAL_SECS)),
@@ -239,6 +298,156 @@ impl<A: Api> ProposerApiTile<A> {
         self.headers.insert(pending.id, pending);
     }
 
+    fn on_header_stream(&mut self, request: Inbound) {
+        let mut segments = request.params.split('/');
+        let (Some(Ok(slot)), Some(Ok(parent_hash)), Some(Ok(pubkey))) = (
+            segments.next().map(str::parse),
+            segments.next().map(str::parse),
+            segments.next().map(str::parse),
+        ) else {
+            self.server.respond_text(request.responder, 400, "Invalid URL");
+            return;
+        };
+        let params = GetHeaderParams { slot, parent_hash, pubkey };
+        let span = info_span!(
+            "header_stream",
+            id = request.responder.request_id.to_str().unwrap_or_default(),
+            slot = params.slot,
+            parent_hash = ?params.parent_hash,
+        );
+        let _entered = span.enter();
+
+        let admitted = match self.api.admit_stream(
+            self.head_slot,
+            self.duty.as_ref(),
+            &params,
+            &request.headers,
+            &self.terminating,
+        ) {
+            Ok(admitted) => admitted,
+            Err(error) => return self.respond_error(request.responder, error),
+        };
+        let AdmittedStream { fork, is_mev_boost, user_agent, ip_addr, interval, .. } = admitted;
+
+        let token = request.responder.token;
+        if !self.server.accept(request.responder) {
+            debug!("header stream caller left before the upgrade");
+            return;
+        }
+
+        let now = Instant::now();
+        let stream = HeaderStream {
+            token,
+            params,
+            fork,
+            is_mev_boost,
+            user_agent,
+            ip_addr,
+            peer: request.peer,
+            trace: GetHeaderTrace {
+                receive: request.received_ns,
+                validation_complete: admitted.validation_complete_ns,
+                ..Default::default()
+            },
+            next_ask: now + admitted.start_in,
+            asked: false,
+            end: now + admitted.window,
+            interval,
+            last_sent: None,
+            delivered: 0,
+            span: span.clone(),
+        };
+        self.next_id += 1;
+        self.stream_wakes.push(Reverse((stream.next_ask.min(stream.end), self.next_id)));
+        self.streams.insert(self.next_id, stream);
+    }
+
+    /// Asks the auctioneer for the best bid of each stream that is due one, and closes
+    /// the streams that have run their time. Returns whether any stream moved on.
+    fn advance_streams(&mut self) -> bool {
+        let now = Instant::now();
+        let terminating = self.terminating.load(Ordering::Relaxed);
+        let mut moved = 0;
+        for _ in 0..MAX_DEADLINES_PER_TURN {
+            let Some(&Reverse((at, id))) = self.stream_wakes.peek() else { break };
+            if now < at || moved == MAX_DUE_PER_TURN {
+                break;
+            }
+            self.stream_wakes.pop();
+            let Some(stream) = self.streams.get_mut(&id) else { continue };
+            let due = if terminating { Due::End } else { stream.due(now) };
+            let _entered = stream.span.enter();
+            match due {
+                // A stale entry: the one that is due is still queued.
+                Due::Nothing => continue,
+                Due::End => {
+                    moved += 1;
+                    info!(
+                        delivered = stream.delivered,
+                        hit_deadline = !terminating,
+                        "header stream closed"
+                    );
+                    self.server.close(stream.token);
+                    drop(_entered);
+                    self.streams.remove(&id);
+                    continue;
+                }
+                Due::Ask => moved += 1,
+            }
+            let reply = Reply::Tile { request: id, tx: self.bids_tx.clone() };
+            let handle = &self.api.auctioneer_handle;
+            if handle.get_header_reply(stream.params, stream.is_mev_boost, reply).is_ok() {
+                stream.asked = true;
+                self.stream_wakes.push(Reverse((stream.end, id)));
+            } else {
+                error!("failed to send get_header to auctioneer");
+                self.stream_wakes.push(Reverse((stream.next_ask.min(stream.end), id)));
+            }
+        }
+        moved > 0
+    }
+
+    /// Sends a stream the bid the auctioneer answered its ask with, unless it is the bid
+    /// sent last.
+    fn deliver_stream_bid(&mut self, id: u64, result: GetHeaderResult) {
+        // Gone if it ended or its caller left meanwhile.
+        let Some(stream) = self.streams.get_mut(&id) else { return };
+        let _entered = stream.span.enter();
+        stream.asked = false;
+        self.stream_wakes.push(Reverse((stream.next_ask.min(stream.end), id)));
+
+        let bid = match result {
+            Ok(bid) => bid,
+            Err(error) => {
+                trace!(%error, "no bid to stream");
+                return;
+            }
+        };
+        let sent = (*bid.block_hash(), *bid.value());
+        if stream.last_sent.replace(sent) == Some(sent) {
+            return;
+        }
+
+        let frame = self.api.stream_bid(
+            bid,
+            stream.params,
+            stream.fork,
+            stream.trace,
+            stream.is_mev_boost,
+            stream.user_agent.clone(),
+            stream.ip_addr,
+            stream.peer,
+            Some(&mut self.signed),
+        );
+        if self.server.send(stream.token, &frame) {
+            stream.delivered += 1;
+        } else {
+            debug!(delivered = stream.delivered, "failed to send bid, header stream closed");
+            drop(_entered);
+            self.streams.remove(&id);
+        }
+    }
+
     /// Asks the auctioneer for the requests whose hold has ended and answers 408 to
     /// those that waited too long. Returns whether any request moved on.
     fn advance_headers(&mut self) -> bool {
@@ -314,8 +523,11 @@ impl<A: Api> ProposerApiTile<A> {
         for _ in 0..MAX_ANSWERS_PER_TURN {
             let Ok((id, result)) = self.bids_rx.try_recv() else { break };
             worked = true;
-            // Gone if its caller disconnected or timed out meanwhile.
-            let Some(mut pending) = self.headers.remove(&id) else { continue };
+            // Gone if its caller disconnected or timed out meanwhile, unless a stream asked.
+            let Some(mut pending) = self.headers.remove(&id) else {
+                self.deliver_stream_bid(id, result);
+                continue;
+            };
             let span = pending.span.clone();
             let _entered = span.enter();
             pending.guard.done_fetch = true;
@@ -380,6 +592,7 @@ impl<A: Api> Tile<HelixSpine> for ProposerApiTile<A> {
                     self.server.respond(request.responder, status, &[], &[]);
                 }
                 Route::GetHeader => self.on_get_header(request),
+                Route::HeaderStream => self.on_header_stream(request),
                 route => unreachable!("{route:?} is not served by this tile"),
             }
         }
@@ -390,12 +603,25 @@ impl<A: Api> Tile<HelixSpine> for ProposerApiTile<A> {
             self.closed_now.extend(self.closed.drain(..));
             let closed = &self.closed_now;
             self.headers.retain(|_, pending| !closed.contains(&pending.responder.token));
+            self.streams.retain(|_, stream| {
+                let open = !closed.contains(&stream.token);
+                if !open {
+                    let _entered = stream.span.enter();
+                    info!(
+                        delivered = stream.delivered,
+                        hit_deadline = false,
+                        "header stream closed"
+                    );
+                }
+                open
+            });
             self.closed_now.clear();
         }
 
         // Answers first: one that is already here must not lose to the timeout sweep.
         worked |= self.deliver_bids();
         worked |= self.advance_headers();
+        worked |= self.advance_streams();
         if worked {
             adapter.mark_work();
         }
@@ -403,7 +629,7 @@ impl<A: Api> Tile<HelixSpine> for ProposerApiTile<A> {
         // The sweep stops the tile for as long as it takes, so it waits for a moment
         // with nobody held.
         self.prune_due |= self.prune.fired();
-        if self.prune_due && self.headers.is_empty() {
+        if self.prune_due && self.headers.is_empty() && self.streams.is_empty() {
             self.prune_due = false;
             self.server.prune_limiters();
         }
@@ -415,5 +641,64 @@ impl<A: Api> Tile<HelixSpine> for ProposerApiTile<A> {
         for (_, pending) in self.headers.drain() {
             std::mem::forget(pending.guard);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(now: Instant, start_in_ms: u64, window_ms: u64) -> HeaderStream {
+        HeaderStream {
+            token: Token(0),
+            params: GetHeaderParams {
+                slot: 1,
+                parent_hash: Default::default(),
+                pubkey: Default::default(),
+            },
+            fork: ForkName::Fulu,
+            is_mev_boost: true,
+            user_agent: None,
+            ip_addr: None,
+            peer: "127.0.0.1:1".parse().unwrap(),
+            trace: GetHeaderTrace::default(),
+            next_ask: now + Duration::from_millis(start_in_ms),
+            asked: false,
+            end: now + Duration::from_millis(window_ms),
+            interval: Duration::from_millis(5),
+            last_sent: None,
+            delivered: 0,
+            span: tracing::Span::none(),
+        }
+    }
+
+    #[test]
+    fn a_stream_asks_every_interval_one_answer_at_a_time_until_its_end() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut stream = stream(t0, 100, 130);
+
+        assert_eq!(stream.due(at(99)), Due::Nothing);
+        assert_eq!(stream.due(at(100)), Due::Ask);
+        assert_eq!(stream.due(at(104)), Due::Nothing);
+        assert_eq!(stream.due(at(105)), Due::Ask);
+
+        // No second ask while the answer to the first is awaited.
+        stream.asked = true;
+        assert_eq!(stream.due(at(117)), Due::Nothing);
+        stream.asked = false;
+        // The late ask goes out at once, and the next a whole interval after it.
+        assert_eq!(stream.due(at(117)), Due::Ask);
+        assert_eq!(stream.due(at(121)), Due::Nothing);
+        assert_eq!(stream.due(at(122)), Due::Ask);
+
+        stream.asked = true;
+        assert_eq!(stream.due(at(130)), Due::End, "the end does not wait for an answer");
+    }
+
+    #[test]
+    fn a_stream_with_no_time_left_ends_without_asking() {
+        let t0 = Instant::now();
+        assert_eq!(stream(t0, 0, 0).due(t0), Due::End);
     }
 }

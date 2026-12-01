@@ -1,6 +1,7 @@
 //! The HTTP listener an API tile serves its routes from.
 
 use std::{
+    io::Write,
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     time::Duration,
@@ -8,7 +9,8 @@ use std::{
 
 use flux_network::{
     Network, Token,
-    http::{HttpEvent, HttpNetwork},
+    http::{HttpEvent, HttpNetwork, HttpRequest, reason_phrase},
+    websocket::{WsEvent, WsKind, WsNetwork, is_upgrade},
 };
 use governor::{
     DefaultKeyedRateLimiter, Quota, RateLimiter,
@@ -33,6 +35,8 @@ struct ServedRoute {
     /// Length of the path up to its first parameter, and how many parameters follow.
     prefix: usize,
     params: usize,
+    /// Whether the route is a websocket, served from the stream listener.
+    stream: bool,
     limiter: Option<DefaultKeyedRateLimiter<IpAddr>>,
 }
 
@@ -56,6 +60,8 @@ pub(crate) struct Responder {
     pub request_id: HeaderValue,
     /// `None` for a request that matched no route.
     metrics: Option<ApiMetrics>,
+    /// Whether the request came in on the stream listener.
+    stream: bool,
 }
 
 pub(crate) struct Inbound {
@@ -71,6 +77,8 @@ pub(crate) struct Inbound {
 pub(crate) struct ApiServer {
     net: Network,
     http: HttpNetwork,
+    /// The listener of the websocket routes, when it has an address to listen on.
+    streams: Option<WsNetwork>,
     routes: Vec<ServedRoute>,
     peers: FxHashMap<Token, SocketAddr>,
     /// Requests refused while the listener was borrowed for delivery.
@@ -80,10 +88,12 @@ pub(crate) struct ApiServer {
 impl ApiServer {
     /// Serves the routes of `served` that `config` enables. HTTP/1.1 only: an HTTP/2
     /// stream reset is not reported, and a handler holding a request needs to learn
-    /// that its caller gave up.
+    /// that its caller gave up. The websocket routes are served on `stream_addrs`, which
+    /// takes no other request: Flux's HTTP listener does not upgrade a connection.
     pub fn new(
         name: &'static str,
         addrs: &[SocketAddr],
+        stream_addrs: &[SocketAddr],
         config: &RouterConfig,
         served: &[(Route, &'static str)],
     ) -> Self {
@@ -108,7 +118,16 @@ impl ApiServer {
                 RateLimiter::keyed(quota)
             });
             let params = path[prefix..].split('/').filter(|s| !s.is_empty()).count();
-            routes.push(ServedRoute { route: *route, method, path, prefix, params, limiter });
+            let stream = *route == Route::HeaderStream;
+            routes.push(ServedRoute {
+                route: *route,
+                method,
+                path,
+                prefix,
+                params,
+                stream,
+                limiter,
+            });
         }
 
         let mut net = Network::default();
@@ -121,7 +140,18 @@ impl ApiServer {
             info!(%addr, name, "API tile listening");
         }
 
-        Self { net, http, routes, peers: FxHashMap::default(), refused: Vec::new() }
+        let streams = (!stream_addrs.is_empty()).then(|| {
+            let mut streams = WsNetwork::default().with_name("api_streams");
+            for addr in stream_addrs {
+                streams.listen(&mut net, *addr).unwrap_or_else(|e| {
+                    panic!("failed to bind the {name} API streams on {addr}: {e}")
+                });
+                info!(%addr, name, "API tile listening for streams");
+            }
+            streams
+        });
+
+        Self { net, http, streams, routes, peers: FxHashMap::default(), refused: Vec::new() }
     }
 
     /// Appends the requests that arrived to `requests` and answers those no route
@@ -131,8 +161,13 @@ impl ApiServer {
     /// Returns whether anything happened.
     pub fn poll(&mut self, requests: &mut Vec<Inbound>, closed: &mut Vec<Token>) -> bool {
         let http = &mut self.http;
+        let streams = &mut self.streams;
         let mut worked = self.net.poll_with(|event| {
-            http.on_event(&event);
+            if !http.on_event(&event) &&
+                let Some(streams) = streams
+            {
+                streams.on_event(&event);
+            }
         });
 
         let routes = &self.routes;
@@ -147,67 +182,23 @@ impl ApiServer {
                 closed.push(token);
             }
             HttpEvent::Request { token, request } => {
-                let received_ns = utcnow_ns();
                 let Some(peer) = peers.get(&token).copied() else { return };
-                let mut headers = HeaderMap::with_capacity(request.headers.len());
-                for header in request.headers {
-                    if let (Ok(name), Ok(value)) = (
-                        HeaderName::from_bytes(header.name.as_bytes()),
-                        HeaderValue::from_bytes(header.value),
-                    ) {
-                        headers.append(name, value);
-                    }
-                }
-                let request_id = headers
-                    .get(X_REQUEST_ID)
-                    .filter(|id| id.to_str().is_ok())
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        let mut id = Uuid::encode_buffer();
-                        let id = Uuid::new_v4().as_hyphenated().encode_lower(&mut id);
-                        HeaderValue::from_str(id).expect("a uuid is a valid header value")
-                    });
-                // Handlers see the id among the headers, as behind axum's request-id layer.
-                headers.insert(X_REQUEST_ID, request_id.clone());
-                let path = request.path.split('?').next().unwrap_or_default();
-
-                let mut status = 404;
-                for served in routes {
-                    let Some(params) = served.params_of(path) else { continue };
-                    // A route that answers GET answers HEAD; the listener drops the body.
-                    let head = served.method == "GET" && request.method == "HEAD";
-                    if served.method != request.method && !head {
-                        status = 405;
-                        continue;
-                    }
-                    let responder = Responder {
-                        token,
-                        request_id,
-                        metrics: Some(ApiMetrics::new(served.path.clone())),
-                    };
-                    let limited = served
-                        .limiter
-                        .as_ref()
-                        .and_then(|limiter| limiter.check_key(&client_ip(&headers, peer)).err());
-                    if let Some(until) = limited {
-                        let wait = until.wait_time_from(DefaultClock::default().now());
-                        refused.push((responder, 429, wait.as_secs()));
-                        return;
-                    }
-                    requests.push(Inbound {
-                        route: served.route,
-                        peer,
-                        received_ns,
-                        headers,
-                        params: params.to_owned(),
-                        responder,
-                    });
-                    return;
-                }
-                refused.push((Responder { token, request_id, metrics: None }, status, 0));
+                route(routes, false, token, peer, &request, requests, refused);
             }
             _ => {}
         });
+        if let Some(streams) = &mut self.streams {
+            streams.drive(&mut self.net, |event| match event {
+                WsEvent::Request { token, peer_addr, request } => {
+                    route(routes, true, token, peer_addr, &request, requests, refused);
+                }
+                // A caller that closes its stream is gone before its connection is.
+                WsEvent::Close { token, .. } | WsEvent::Disconnected { token } => {
+                    closed.push(token);
+                }
+                _ => {}
+            });
+        }
 
         worked |= !self.refused.is_empty();
         while let Some((responder, status, wait_secs)) = self.refused.pop() {
@@ -243,7 +234,30 @@ impl ApiServer {
         let request_id = responder.request_id.to_str().unwrap_or_default();
         let mut all = [(X_REQUEST_ID, request_id); MAX_RESPONSE_HEADERS + 1];
         all[1..=headers.len()].copy_from_slice(headers);
-        self.http.respond(&mut self.net, responder.token, status, &all[..=headers.len()], body);
+        let headers = &all[..=headers.len()];
+        if !responder.stream {
+            self.http.respond(&mut self.net, responder.token, status, headers, body);
+        } else if (400..=599).contains(&status) {
+            if let Some(streams) = &mut self.streams {
+                streams.reject(&mut self.net, responder.token, status, headers, body);
+            }
+        } else {
+            // The websocket layer refuses with an error only. This writes what it would
+            // and closes the same way; the layer forgets the connection when it is gone.
+            self.net.send_with(responder.token, |out| {
+                write!(out, "HTTP/1.1 {status} {}\r\n", reason_phrase(status)).unwrap();
+                for (name, value) in headers {
+                    write!(out, "{name}: {value}\r\n").unwrap();
+                }
+                // A 204 carries no body, and no length either.
+                if !body.is_empty() {
+                    write!(out, "Content-Length: {}\r\n", body.len()).unwrap();
+                }
+                out.extend_from_slice(b"Connection: close\r\n\r\n");
+                out.extend_from_slice(body);
+            });
+            self.net.disconnect_when_drained(responder.token);
+        }
 
         if let Some(mut metrics) = responder.metrics {
             let no_body = Duration::ZERO;
@@ -254,6 +268,102 @@ impl ApiServer {
     pub fn respond_text(&mut self, responder: Responder, status: u16, body: &str) {
         self.respond(responder, status, &[TEXT], body.as_bytes());
     }
+
+    /// Opens the stream a websocket request asked for. `false` if its caller has gone.
+    pub fn accept(&mut self, responder: Responder) -> bool {
+        let Some(streams) = &mut self.streams else { return false };
+        let opened = streams.accept(&mut self.net, responder.token);
+        if opened && let Some(mut metrics) = responder.metrics {
+            let no_body = Duration::ZERO;
+            metrics.record("101", 0, no_body, no_body, no_body);
+        }
+        opened
+    }
+
+    /// Sends one binary message on an open stream. `false` if the stream has gone or
+    /// its caller reads too slowly to take it.
+    pub fn send(&mut self, token: Token, message: &[u8]) -> bool {
+        let Some(streams) = &mut self.streams else { return false };
+        streams.send(&mut self.net, token, WsKind::Binary, message)
+    }
+
+    /// Ends an open stream with a normal close.
+    pub fn close(&mut self, token: Token) {
+        if let Some(streams) = &mut self.streams {
+            streams.send_close(&mut self.net, token, 1000);
+        }
+    }
+}
+
+/// Appends `request` to `requests` when a route of the listener it came in on takes it,
+/// and to `refused` with the status that answers it otherwise.
+fn route(
+    routes: &[ServedRoute],
+    stream: bool,
+    token: Token,
+    peer: SocketAddr,
+    request: &HttpRequest<'_>,
+    requests: &mut Vec<Inbound>,
+    refused: &mut Vec<(Responder, u16, u64)>,
+) {
+    let received_ns = utcnow_ns();
+    let mut headers = HeaderMap::with_capacity(request.headers.len());
+    for header in request.headers {
+        if let (Ok(name), Ok(value)) =
+            (HeaderName::from_bytes(header.name.as_bytes()), HeaderValue::from_bytes(header.value))
+        {
+            headers.append(name, value);
+        }
+    }
+    let request_id =
+        headers.get(X_REQUEST_ID).filter(|id| id.to_str().is_ok()).cloned().unwrap_or_else(|| {
+            let mut id = Uuid::encode_buffer();
+            let id = Uuid::new_v4().as_hyphenated().encode_lower(&mut id);
+            HeaderValue::from_str(id).expect("a uuid is a valid header value")
+        });
+    // Handlers see the id among the headers, as behind axum's request-id layer.
+    headers.insert(X_REQUEST_ID, request_id.clone());
+    let path = request.path.split('?').next().unwrap_or_default();
+
+    let mut status = 404;
+    for served in routes.iter().filter(|served| served.stream == stream) {
+        let Some(params) = served.params_of(path) else { continue };
+        // A route that answers GET answers HEAD; the listener drops the body.
+        let head = served.method == "GET" && request.method == "HEAD" && !stream;
+        if served.method != request.method && !head {
+            status = 405;
+            continue;
+        }
+        let responder = Responder {
+            token,
+            request_id,
+            metrics: Some(ApiMetrics::new(served.path.clone())),
+            stream,
+        };
+        if stream && !is_upgrade(request) {
+            refused.push((responder, 400, 0));
+            return;
+        }
+        let limited = served
+            .limiter
+            .as_ref()
+            .and_then(|limiter| limiter.check_key(&client_ip(&headers, peer)).err());
+        if let Some(until) = limited {
+            let wait = until.wait_time_from(DefaultClock::default().now());
+            refused.push((responder, 429, wait.as_secs()));
+            return;
+        }
+        requests.push(Inbound {
+            route: served.route,
+            peer,
+            received_ns,
+            headers,
+            params: params.to_owned(),
+            responder,
+        });
+        return;
+    }
+    refused.push((Responder { token, request_id, metrics: None, stream }, status, 0));
 }
 
 /// The address a rate limit is keyed on: the caller a proxy names, else the socket peer.
@@ -296,7 +406,7 @@ mod tests {
         let path = route.path();
         let prefix = path.find('{').unwrap_or(path.len());
         let params = path[prefix..].split('/').filter(|s| !s.is_empty()).count();
-        ServedRoute { route, method: "GET", path, prefix, params, limiter: None }
+        ServedRoute { route, method: "GET", path, prefix, params, stream: false, limiter: None }
     }
 
     /// Sends `raw` on a fresh connection and returns the whole response, answering
@@ -339,7 +449,7 @@ mod tests {
             shutdown_delay_ms: 0,
         };
         let served = [(Route::Status, "GET"), (Route::GetHeader, "GET")];
-        let mut server = ApiServer::new("test", &[addr], &config, &served);
+        let mut server = ApiServer::new("test", &[addr], &[], &config, &served);
         let get = |path: &str, extra: &str| {
             format!("GET {path} HTTP/1.1\r\nhost: relay\r\nconnection: close\r\n{extra}\r\n")
         };
@@ -365,6 +475,114 @@ mod tests {
         let limited = exchange(&mut server, addr, &from("9.9.9.9"));
         assert!(limited.starts_with("HTTP/1.1 429"), "{limited}");
         assert!(exchange(&mut server, addr, &from("8.8.8.8")).starts_with("HTTP/1.1 200"));
+    }
+
+    /// Polls `server` until `stream` has yielded `want` bytes or closed, answering every
+    /// routed request with `answer`.
+    fn read_while_serving(
+        server: &mut ApiServer,
+        stream: &mut TcpStream,
+        want: usize,
+        closed: &mut Vec<Token>,
+        mut answer: impl FnMut(&mut ApiServer, Inbound),
+    ) -> Vec<u8> {
+        let mut requests = Vec::new();
+        let mut read = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while read.len() < want {
+            assert!(Instant::now() < deadline, "read only {:?}", String::from_utf8_lossy(&read));
+            server.poll(&mut requests, closed);
+            for request in requests.drain(..) {
+                answer(server, request);
+            }
+            let mut chunk = [0; 1024];
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => read.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        read
+    }
+
+    #[test]
+    fn a_stream_is_upgraded_sent_to_and_closed_on_its_own_listener() {
+        let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (addr, stream_addr) = (free(), free());
+        let config = RouterConfig {
+            enabled_routes: vec![
+                RouteInfo { route: Route::GetHeader, rate_limit: None },
+                RouteInfo { route: Route::HeaderStream, rate_limit: None },
+            ],
+            shutdown_delay_ms: 0,
+        };
+        let served = [(Route::GetHeader, "GET"), (Route::HeaderStream, "GET")];
+        let mut server = ApiServer::new("test", &[addr], &[stream_addr], &config, &served);
+        let connect = |to: SocketAddr, raw: &str| {
+            let mut stream = TcpStream::connect(to).unwrap();
+            stream.set_nonblocking(true).unwrap();
+            stream.write_all(raw.as_bytes()).unwrap();
+            stream
+        };
+        let path = "/eth/v1/builder/header_stream/1/0xab/0xcd";
+        let upgrade = format!(
+            "GET {path} HTTP/1.1\r\nhost: relay\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\
+             sec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        let plain = format!("GET {path} HTTP/1.1\r\nhost: relay\r\n\r\n");
+        let mut closed = Vec::new();
+        let refuse = |_: &mut ApiServer, _: Inbound| panic!("a refused request was routed");
+
+        // Each listener serves its own routes only, and a stream route only an upgrade.
+        let mut on_http = connect(addr, &upgrade);
+        let not_found = read_while_serving(&mut server, &mut on_http, 12, &mut closed, refuse);
+        assert!(not_found.starts_with(b"HTTP/1.1 404"));
+        let mut header = connect(stream_addr, &upgrade.replace("header_stream", "header"));
+        let not_found = read_while_serving(&mut server, &mut header, 12, &mut closed, refuse);
+        assert!(not_found.starts_with(b"HTTP/1.1 404"));
+        let mut not_upgrade = connect(stream_addr, &plain);
+        let bad = read_while_serving(&mut server, &mut not_upgrade, 12, &mut closed, refuse);
+        assert!(bad.starts_with(b"HTTP/1.1 400"));
+
+        // A refusal that is not an error is written and the connection closed.
+        let mut refused = connect(stream_addr, &upgrade);
+        let no_content =
+            read_while_serving(&mut server, &mut refused, usize::MAX, &mut closed, |server, r| {
+                server.respond(r.responder, 204, &[], &[])
+            });
+        let no_content = String::from_utf8(no_content).unwrap();
+        assert!(no_content.starts_with("HTTP/1.1 204"), "{no_content}");
+        assert!(!no_content.to_ascii_lowercase().contains("content-length"), "{no_content}");
+
+        // An accepted stream gets the handshake, then each message as one binary frame.
+        let mut stream = connect(stream_addr, &upgrade);
+        let mut token = None;
+        let handshake = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+            Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+        let wanted = handshake.len() + 2 + 3;
+        let opened =
+            read_while_serving(&mut server, &mut stream, wanted, &mut closed, |server, request| {
+                assert_eq!(request.route, Route::HeaderStream);
+                assert_eq!(request.params, "1/0xab/0xcd");
+                let stream = request.responder.token;
+                token = Some(stream);
+                assert!(server.accept(request.responder));
+                assert!(server.send(stream, b"bid"));
+            });
+        assert_eq!(&opened[..handshake.len()], handshake.as_bytes());
+        assert_eq!(&opened[handshake.len()..], [0x82, 3, b'b', b'i', b'd']);
+
+        // Ended by the server: a close frame, then the connection, which the owner hears of.
+        let token = token.unwrap();
+        closed.clear();
+        server.close(token);
+        let end = read_while_serving(&mut server, &mut stream, usize::MAX, &mut closed, refuse);
+        assert_eq!(end, [0x88, 2, 0x03, 0xe8]);
+        while !closed.contains(&token) {
+            server.poll(&mut Vec::new(), &mut closed);
+        }
+        assert!(!server.send(token, b"bid"), "a closed stream takes no message");
     }
 
     #[test]

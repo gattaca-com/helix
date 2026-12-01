@@ -304,8 +304,11 @@ async fn run(
         );
 
         if let Some(port) = config.api_tile_port {
+            let stream_addrs =
+                config.api_tile_stream_port.map(|port| config.bind_addrs(port)).unwrap_or_default();
             let tile = ProposerApiTile::new(
                 &config.bind_addrs(port),
+                &stream_addrs,
                 &config.router_config,
                 proposer_api,
                 terminating.clone(),

@@ -81,6 +81,10 @@ pub struct RelayConfig {
     /// stay on `api_port` too; unset, the tile does not start.
     #[serde(default)]
     pub api_tile_port: Option<u16>,
+    /// Port for the header stream served from the same tile, which needs `api_tile_port`
+    /// set. A websocket takes a listener of its own. Unset, the tile serves no stream.
+    #[serde(default)]
+    pub api_tile_stream_port: Option<u16>,
     #[serde(default = "default_bind_ips")]
     pub bind_ips: Vec<IpAddr>,
     #[serde(default = "default_usize::<512>")]
@@ -183,6 +187,7 @@ impl RelayConfig {
             api_port: 4040,
             tcp_port: 4041,
             api_tile_port: None,
+            api_tile_stream_port: None,
             bind_ips: default_bind_ips(),
             tcp_max_connections: 512,
             udp_top_bid_enabled: false,

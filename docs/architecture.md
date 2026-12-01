@@ -256,6 +256,11 @@ ids and request metrics.
 - `GET /eth/v1/builder/header/:slot/:parent/:pubkey`: held here for its timing-game
   delay, then asked of the Auctioneer over the `event` channel. The answer comes back
   on `header_replies`, and the tile signs and sends it.
+- `GET /eth/v1/builder/header_stream/:slot/:parent/:pubkey` on `api_tile_stream_port`:
+  a websocket, which Flux serves from a listener of its own. For the stream's window
+  the tile asks the Auctioneer for the best bid every `header_stream.interval_ms`, one
+  ask at a time, and sends each bid that differs from the one before as a binary
+  message. It closes the stream when the window ends.
 
 ```
 Proposers ===[HTTP]==> this --[event crossbeam]----------> Auctioneer
