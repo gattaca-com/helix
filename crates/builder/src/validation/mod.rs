@@ -69,6 +69,8 @@ pub struct ExecutedBlock {
     pub tx_details: Vec<TxDetail>,
 }
 
+type BlockOutputs = (Vec<Receipt>, Vec<TxDetail>, Vec<AccountUpdate>);
+
 #[derive(Clone)]
 pub struct BlockValidator {
     store: Store,
@@ -291,10 +293,19 @@ impl BlockValidator {
     /// execution produced. Writes nothing to the store.
     pub fn execute(&self, prepared: PreparedBlock) -> Result<ExecutedBlock, ValidationError> {
         let PreparedBlock { block, parent_header } = prepared;
+        let (receipts, tx_details, account_updates) = self.run_block(&block, &parent_header)?;
+        Ok(ExecutedBlock { block, parent_header, receipts, account_updates, tx_details })
+    }
+
+    fn run_block(
+        &self,
+        block: &Block,
+        parent_header: &BlockHeader,
+    ) -> Result<BlockOutputs, ValidationError> {
         let chain_config = self.store.get_chain_config();
 
         let t = Instant::now();
-        validate_block_pre_execution(&block, &parent_header, &chain_config, ELASTICITY_MULTIPLIER)
+        validate_block_pre_execution(block, parent_header, &chain_config, ELASTICITY_MULTIPLIER)
             .map_err(|e| ValidationError::PreExecution(e.to_string()))?;
         let t = metrics::sim_lap("pre_execution", t);
 
@@ -303,7 +314,7 @@ impl BlockValidator {
             .get(
                 &self.store,
                 block.header.parent_hash,
-                &parent_header,
+                parent_header,
                 chain_config.fork(block.header.timestamp),
                 self.head.borrow().number.saturating_sub(self.validation_window),
             )
@@ -316,12 +327,12 @@ impl BlockValidator {
         let is_amsterdam = chain_config.is_amsterdam_activated(block.header.timestamp);
         let merkle_pool = if is_amsterdam { None } else { self.merkle_pools.checkout() };
         let queue_length = AtomicUsize::new(0);
-        let (receipts, tx_details, account_updates) = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             let (mut stream, merkleizer) = merkle_pool
                 .as_ref()
                 .map(|pool| {
                     let (tx, rx) = mpsc::channel();
-                    let (parent_header, queue_length) = (&parent_header, &queue_length);
+                    let (parent_header, queue_length) = (parent_header, &queue_length);
                     let merkleizer = scope.spawn(move || {
                         pool.blockchain.merkleize_stream(rx, parent_header, queue_length)
                     });
@@ -331,12 +342,12 @@ impl BlockValidator {
 
             let (receipts, requests, gas_used, tx_details, bal) = if is_amsterdam {
                 let (result, bal) = vm
-                    .execute_block(&block)
+                    .execute_block(block)
                     .map_err(|e| ValidationError::Execution(e.to_string()))?;
                 (result.receipts, result.requests, result.block_gas_used, Vec::new(), bal)
             } else {
                 let (receipts, tx_details, gas_used) =
-                    Self::execute_transactions(&mut vm, &block, stream.as_mut())?;
+                    Self::execute_transactions(&mut vm, block, stream.as_mut())?;
                 let t = Instant::now();
                 let requests = vm
                     .extract_requests(&receipts, &block.header)
@@ -421,9 +432,7 @@ impl BlockValidator {
             }
 
             Ok((receipts, tx_details, account_updates))
-        })?;
-
-        Ok(ExecutedBlock { block, parent_header, receipts, account_updates, tx_details })
+        })
     }
 
     /// The transaction loop of ethrex's `execute_block`, reading the coinbase
