@@ -120,7 +120,10 @@ impl SimulatorClient {
         })
     }
 
-    pub(super) fn ssz_sim_outcome(
+    /// A simulator's answer to an SSZ validation request, as the auctioneer
+    /// classifies it. Public so an embedder that sends its own validation
+    /// requests classifies them the same way.
+    pub fn ssz_sim_outcome(
         status: u16,
         body: &[u8],
         endpoint: &str,
