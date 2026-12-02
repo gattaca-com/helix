@@ -8,6 +8,7 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
+use url::Position;
 
 use crate::{
     BeaconClientConfig,
@@ -76,7 +77,8 @@ impl BeaconClient {
         let body_bytes = Bytes::from(block.as_ssz_bytes());
         let req = Request::builder()
             .method("POST")
-            .uri(target.as_str())
+            .uri(&target[Position::BeforePath..Position::AfterQuery])
+            .header("host", target.host_str().unwrap_or_default())
             .header(CONSENSUS_VERSION_HEADER, fork.to_string())
             .header(CONTENT_TYPE, "application/octet-stream")
             .body(Full::new(body_bytes))?;
@@ -121,7 +123,8 @@ impl BeaconClient {
         let target = self.config.url.join("eth/v2/beacon/blocks")?;
         let req = Request::builder()
             .method("POST")
-            .uri(target.as_str())
+            .uri(&target[Position::BeforePath..Position::AfterQuery])
+            .header("host", target.host_str().unwrap_or_default())
             .header(CONSENSUS_VERSION_HEADER, ForkName::Gloas.to_string())
             .header(CONTENT_TYPE, "application/octet-stream")
             .body(Full::new(block))?;
@@ -152,7 +155,8 @@ impl BeaconClient {
         );
         let req = Request::builder()
             .method("POST")
-            .uri(target.as_str())
+            .uri(&target[Position::BeforePath..Position::AfterQuery])
+            .header("host", target.host_str().unwrap_or_default())
             .header(CONSENSUS_VERSION_HEADER, fork.to_string())
             .header(BLOB_DATA_INCLUDED_HEADER, "true")
             .header(CONTENT_TYPE, "application/octet-stream")
@@ -252,6 +256,37 @@ mod tests {
 
         mock.assert();
         assert_eq!(result.unwrap(), 200);
+    }
+
+    /// `HttpClient` writes the request as built. Lodestar and Teku answer an absolute target with
+    /// no `Host` header with a 400 that is not JSON, which fails the payload reveal
+    #[test]
+    fn publish_execution_payload_envelope_sends_the_path_and_a_host_header() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let head = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            let mut body = vec![0u8; empty_envelope().len()];
+            stream.read_exact(&mut body).unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").unwrap();
+            String::from_utf8(head).unwrap().to_lowercase()
+        });
+
+        publish_envelope(&test_client(url)).unwrap();
+
+        let head = head.join().unwrap();
+        let request_line = head.lines().next().unwrap();
+        assert_eq!(
+            request_line,
+            "post /eth/v1/beacon/execution_payload_envelopes?broadcast_validation=consensus_and_equivocation http/1.1"
+        );
+        assert!(head.contains("\r\nhost: 127.0.0.1\r\n"), "{head}");
     }
 
     #[test]
