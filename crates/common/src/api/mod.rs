@@ -13,6 +13,10 @@ pub const PATH_DATA_ADJUSTMENTS: &str = "/adjustments";
 pub const PATH_MERGED_BLOCKS: &str = "/merged_blocks";
 pub const PATH_MERGED_TXS: &str = "/merged_txs";
 
+/// Marks a delegated request auth: its data is an accepted value, this marker, the delegate
+/// pubkey and the proposer's signature
+pub const REQUEST_AUTH_DELEGATE: &str = "?delegate=";
+
 /// Auth token, a uuid. Registered by the proposer, then required to open a
 /// header stream for it.
 pub const HEADER_API_KEY: &str = "x-api-key";

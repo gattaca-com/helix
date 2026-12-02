@@ -153,6 +153,13 @@ pub enum ProposerApiError {
 
     #[error("the block is not signed by its slot's scheduled proposer")]
     InvalidProposerSignature,
+
+    // Delegated request auth, an extension to builder-specs
+    #[error("invalid SignedBuilderRequestAuth: {0}")]
+    InvalidDelegatedRequestAuth(&'static str),
+
+    #[error("invalid SignedBuilderRequestAuth: delegate signature verification failed")]
+    InvalidDelegatedRequestAuthSignature,
 }
 
 impl ProposerApiError {
@@ -218,12 +225,14 @@ impl ProposerApiError {
             ProposerApiError::RequestAuthSlotMismatch { .. } |
             ProposerApiError::MissingTimingHeaders |
             ProposerApiError::RequestAuthDataMismatch |
+            ProposerApiError::InvalidDelegatedRequestAuth(_) |
             ProposerApiError::InvalidProposerSignature => StatusCode::BAD_REQUEST,
 
             // All authentication failures, kept indistinguishable by status
             ProposerApiError::InvalidApiKey |
             ProposerApiError::StreamNotAdmitted |
-            ProposerApiError::InvalidRequestAuthSignature => StatusCode::UNAUTHORIZED,
+            ProposerApiError::InvalidRequestAuthSignature |
+            ProposerApiError::InvalidDelegatedRequestAuthSignature => StatusCode::UNAUTHORIZED,
 
             ProposerApiError::InternalServerError | ProposerApiError::NoExecutionPayloadFound => {
                 StatusCode::INTERNAL_SERVER_ERROR
