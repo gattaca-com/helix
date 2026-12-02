@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use alloy_primitives::{B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use axum::{
     Extension,
     extract::{
@@ -175,19 +175,18 @@ impl<A: Api> ProposerApi<A> {
         })
     }
 
-    /// Records the bid as streamed and frames it, signed, for the proposer.
-    pub(super) fn stream_bid(
+    /// Signs the bid and frames it for the proposer. Record it with [`Self::record_streamed`]
+    /// once the frame is on its way.
+    pub(super) fn frame_bid(
         &self,
         bid: PayloadEntry,
         params: GetHeaderParams,
         fork: ForkName,
         mut trace: GetHeaderTrace,
         is_mev_boost: bool,
-        user_agent: Option<String>,
         ip_addr: Option<IpAddr>,
-        peer: SocketAddr,
         signed: Option<&mut SignedBidCache>,
-    ) -> Vec<u8> {
+    ) -> StreamedBid {
         trace.best_bid_fetched = utcnow_ns();
 
         let block_hash = *bid.block_hash();
@@ -204,41 +203,65 @@ impl<A: Api> ProposerApi<A> {
             Some(cache) => cache.get_or_sign(key, sign),
             None => sign(),
         };
-        let frame = build_frame(fork, &signed_bid.data);
 
-        info!(%block_hash, ?value, "streamed bid");
+        StreamedBid {
+            frame: build_frame(fork, &signed_bid.data),
+            served: GetHeaderServed {
+                slot: params.slot,
+                receive_ns: trace.receive,
+                best_bid_fetched_ns: trace.best_bid_fetched,
+                block_hash,
+                value,
+                builder_pubkey,
+                proposer_ip: GetHeaderServed::ip_octets(ip_addr),
+                is_mev_boost,
+                streamed: true,
+                proposer_pubkey: params.pubkey,
+                _pad: [0; 6],
+            },
+            trace,
+            proposer_fee_recipient,
+            block_number,
+            extra_data,
+        }
+    }
 
-        let served = GetHeaderServed {
-            slot: params.slot,
-            receive_ns: trace.receive,
-            best_bid_fetched_ns: trace.best_bid_fetched,
-            block_hash,
-            value,
-            builder_pubkey,
-            proposer_ip: GetHeaderServed::ip_octets(ip_addr),
-            is_mev_boost,
-            streamed: true,
-            proposer_pubkey: params.pubkey,
-            _pad: [0; 6],
-        };
+    /// Records a bid as served to the stream it was framed for.
+    pub(super) fn record_streamed(
+        &self,
+        bid: StreamedBid,
+        params: GetHeaderParams,
+        user_agent: Option<String>,
+        peer: SocketAddr,
+    ) {
+        let served = bid.served;
+        info!(block_hash = %served.block_hash, value = ?served.value, "streamed bid");
         self.api_provider.on_header_served(served, peer, &self.header_served);
 
         // TODO: we might want to save these separately with less data?
         self.db.save_get_header_call(
             params,
-            block_hash,
-            value,
-            trace,
-            is_mev_boost,
+            served.block_hash,
+            served.value,
+            bid.trace,
+            served.is_mev_boost,
             user_agent,
-            builder_pubkey,
-            proposer_fee_recipient,
-            block_number,
-            extra_data,
+            served.builder_pubkey,
+            bid.proposer_fee_recipient,
+            bid.block_number,
+            bid.extra_data,
         );
-
-        frame
     }
+}
+
+/// A bid framed for one stream, with what recording it as served needs.
+pub(super) struct StreamedBid {
+    pub(super) frame: Vec<u8>,
+    served: GetHeaderServed,
+    trace: GetHeaderTrace,
+    proposer_fee_recipient: Address,
+    block_number: u64,
+    extra_data: Vec<u8>,
 }
 
 /// Per-connection state, moved into the task that owns the upgraded socket.
@@ -325,21 +348,21 @@ impl<A: Api> HeaderStream<A> {
             return SendResult::Skipped;
         }
 
-        let frame = self.api.stream_bid(
+        let mut bid = self.api.frame_bid(
             bid,
             self.params,
             self.fork,
             self.trace,
             self.is_mev_boost,
-            self.user_agent.clone(),
             self.ip_addr,
-            self.peer,
             None,
         );
+        let frame = std::mem::take(&mut bid.frame);
         if let Err(err) = socket.send(Message::binary(frame)).await {
             debug!(%err, "failed to send bid");
             return SendResult::Closed;
         }
+        self.api.record_streamed(bid, self.params, self.user_agent.clone(), self.peer);
 
         SendResult::Bid
     }

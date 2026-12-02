@@ -119,6 +119,13 @@ impl HeaderStream {
         }
         Due::Ask
     }
+
+    /// Queues the next ask, unless the end, queued at admission, comes first.
+    fn wake_for_next_ask(&self, id: u64, wakes: &mut BinaryHeap<Reverse<(Instant, u64)>>) {
+        if self.next_ask < self.end {
+            wakes.push(Reverse((self.next_ask, id)));
+        }
+    }
 }
 
 /// Serves the proposer API without the async runtime.
@@ -141,9 +148,8 @@ pub struct ProposerApiTile<A: Api> {
     /// due in. An entry outlives a request answered or dropped before then.
     timeouts: VecDeque<(Instant, u64)>,
     streams: FxHashMap<u64, HeaderStream>,
-    /// When to look at each stream next, earliest first: at its next ask, or at its end
-    /// while an answer is awaited. A stream always has an entry, and may have stale ones
-    /// besides, which outlive it too.
+    /// When to look at each stream next, earliest first: its end, queued at admission, and
+    /// its next ask while no answer is awaited. An entry outlives a stream that left early.
     stream_wakes: BinaryHeap<Reverse<(Instant, u64)>>,
     /// The connections closed this turn, kept for its allocation.
     closed_now: FxHashSet<Token>,
@@ -153,6 +159,9 @@ pub struct ProposerApiTile<A: Api> {
     next_id: u64,
     bids_tx: Sender<(u64, GetHeaderResult)>,
     bids_rx: Receiver<(u64, GetHeaderResult)>,
+    /// The auctioneer's answers to streams, apart from those to `get_header`.
+    stream_bids_tx: Sender<(u64, GetHeaderResult)>,
+    stream_bids_rx: Receiver<(u64, GetHeaderResult)>,
     signed: SignedBidCache,
 }
 
@@ -169,6 +178,7 @@ impl<A: Api> ProposerApiTile<A> {
             [(Route::Status, "GET"), (Route::GetHeader, "GET"), (Route::HeaderStream, "GET")];
         // Unbounded, but it never holds more than one answer per pending request.
         let (bids_tx, bids_rx) = crossbeam_channel::unbounded();
+        let (stream_bids_tx, stream_bids_rx) = crossbeam_channel::unbounded();
         Self {
             server: ApiServer::new("proposer_api", addrs, stream_addrs, config, &served),
             requests: Vec::new(),
@@ -190,6 +200,8 @@ impl<A: Api> ProposerApiTile<A> {
             next_id: 0,
             bids_tx,
             bids_rx,
+            stream_bids_tx,
+            stream_bids_rx,
             signed: SignedBidCache::default(),
         }
     }
@@ -329,13 +341,13 @@ impl<A: Api> ProposerApiTile<A> {
         };
         let AdmittedStream { fork, is_mev_boost, user_agent, ip_addr, interval, .. } = admitted;
 
+        let now = Instant::now();
         let token = request.responder.token;
         if !self.server.accept(request.responder) {
             debug!("header stream caller left before the upgrade");
             return;
         }
 
-        let now = Instant::now();
         let stream = HeaderStream {
             token,
             params,
@@ -358,7 +370,11 @@ impl<A: Api> ProposerApiTile<A> {
             span: span.clone(),
         };
         self.next_id += 1;
-        self.stream_wakes.push(Reverse((stream.next_ask.min(stream.end), self.next_id)));
+        // The end is queued once, here. An ask queues only the ask after it.
+        self.stream_wakes.push(Reverse((stream.end, self.next_id)));
+        if stream.next_ask < stream.end {
+            self.stream_wakes.push(Reverse((stream.next_ask, self.next_id)));
+        }
         self.streams.insert(self.next_id, stream);
     }
 
@@ -378,7 +394,7 @@ impl<A: Api> ProposerApiTile<A> {
             let due = if terminating { Due::End } else { stream.due(now) };
             let _entered = stream.span.enter();
             match due {
-                // A stale entry: the one that is due is still queued.
+                // Not expected: an ask is queued only once the one before it is answered.
                 Due::Nothing => continue,
                 Due::End => {
                     moved += 1;
@@ -394,14 +410,13 @@ impl<A: Api> ProposerApiTile<A> {
                 }
                 Due::Ask => moved += 1,
             }
-            let reply = Reply::Tile { request: id, tx: self.bids_tx.clone() };
+            let reply = Reply::Tile { request: id, tx: self.stream_bids_tx.clone() };
             let handle = &self.api.auctioneer_handle;
             if handle.get_header_reply(stream.params, stream.is_mev_boost, reply).is_ok() {
                 stream.asked = true;
-                self.stream_wakes.push(Reverse((stream.end, id)));
             } else {
                 error!("failed to send get_header to auctioneer");
-                self.stream_wakes.push(Reverse((stream.next_ask.min(stream.end), id)));
+                stream.wake_for_next_ask(id, &mut self.stream_wakes);
             }
         }
         moved > 0
@@ -414,8 +429,7 @@ impl<A: Api> ProposerApiTile<A> {
         let Some(stream) = self.streams.get_mut(&id) else { return };
         let _entered = stream.span.enter();
         stream.asked = false;
-        self.stream_wakes.push(Reverse((stream.next_ask.min(stream.end), id)));
-
+        stream.wake_for_next_ask(id, &mut self.stream_wakes);
         let bid = match result {
             Ok(bid) => bid,
             Err(error) => {
@@ -428,19 +442,22 @@ impl<A: Api> ProposerApiTile<A> {
             return;
         }
 
-        let frame = self.api.stream_bid(
+        let bid = self.api.frame_bid(
             bid,
             stream.params,
             stream.fork,
             stream.trace,
             stream.is_mev_boost,
-            stream.user_agent.clone(),
             stream.ip_addr,
-            stream.peer,
             Some(&mut self.signed),
         );
-        if self.server.send(stream.token, &frame) {
+        // Too late, counting the signing: the end queued at admission closes the stream.
+        if Instant::now() >= stream.end {
+            return;
+        }
+        if self.server.send(stream.token, &bid.frame) {
             stream.delivered += 1;
+            self.api.record_streamed(bid, stream.params, stream.user_agent.clone(), stream.peer);
         } else {
             debug!(delivered = stream.delivered, "failed to send bid, header stream closed");
             drop(_entered);
@@ -523,11 +540,8 @@ impl<A: Api> ProposerApiTile<A> {
         for _ in 0..MAX_ANSWERS_PER_TURN {
             let Ok((id, result)) = self.bids_rx.try_recv() else { break };
             worked = true;
-            // Gone if its caller disconnected or timed out meanwhile, unless a stream asked.
-            let Some(mut pending) = self.headers.remove(&id) else {
-                self.deliver_stream_bid(id, result);
-                continue;
-            };
+            // Gone if its caller disconnected or timed out meanwhile.
+            let Some(mut pending) = self.headers.remove(&id) else { continue };
             let span = pending.span.clone();
             let _entered = span.enter();
             pending.guard.done_fetch = true;
@@ -621,6 +635,13 @@ impl<A: Api> Tile<HelixSpine> for ProposerApiTile<A> {
         // Answers first: one that is already here must not lose to the timeout sweep.
         worked |= self.deliver_bids();
         worked |= self.advance_headers();
+        // After everything get_header is due, so a burst of stream answers cannot hold
+        // an answer or a release up.
+        for _ in 0..MAX_ANSWERS_PER_TURN {
+            let Ok((id, result)) = self.stream_bids_rx.try_recv() else { break };
+            worked = true;
+            self.deliver_stream_bid(id, result);
+        }
         worked |= self.advance_streams();
         if worked {
             adapter.mark_work();

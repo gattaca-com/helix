@@ -329,7 +329,7 @@ fn route(
     for served in routes.iter().filter(|served| served.stream == stream) {
         let Some(params) = served.params_of(path) else { continue };
         // A route that answers GET answers HEAD; the listener drops the body.
-        let head = served.method == "GET" && request.method == "HEAD" && !stream;
+        let head = served.method == "GET" && request.method == "HEAD";
         if served.method != request.method && !head {
             status = 405;
             continue;
@@ -579,7 +579,9 @@ mod tests {
         server.close(token);
         let end = read_while_serving(&mut server, &mut stream, usize::MAX, &mut closed, refuse);
         assert_eq!(end, [0x88, 2, 0x03, 0xe8]);
+        let give_up = Instant::now() + Duration::from_secs(5);
         while !closed.contains(&token) {
+            assert!(Instant::now() < give_up, "the owner never heard of the close");
             server.poll(&mut Vec::new(), &mut closed);
         }
         assert!(!server.send(token, b"bid"), "a closed stream takes no message");
