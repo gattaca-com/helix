@@ -158,7 +158,7 @@ pub async fn start(opts: &NodeOptions) -> eyre::Result<NodeHandle> {
 
     let ws_config = ws_addr.map(|addr| ethrex_rpc::WebSocketConfig {
         addr,
-        subscription_manager: ethrex_rpc::SubscriptionManager::spawn(),
+        subscription_manager: ethrex_rpc::SubscriptionManager::spawn(store.clone()),
     });
 
     let bound = ethrex_rpc::bind_api(
