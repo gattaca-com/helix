@@ -453,26 +453,26 @@ impl<B: BidAdjustor> Context<B> {
         self.pending_alert = None;
     }
 
-    pub fn handle_merge_response(&mut self, response: &BlockMergeResponse) {
+    pub fn handle_merge_response(&mut self, response: &BlockMergeResponse) -> bool {
         let block_hash = response.execution_payload.block_hash;
         if let Some(base) = self.gloas_payloads.get(&response.base_block_hash).cloned() {
             let Some(merged) = self.block_merger.prepare_merged_gloas_payload(response, &base)
             else {
                 warn!(%block_hash, "failed to prepare merged gloas payload for storage");
-                return;
+                return false;
             };
             let merged = GloasPayload::new(merged, base.fee_recipient, base.receive_ns);
             self.gloas_payloads.insert(block_hash, merged);
-            return;
+            return true;
         }
         let Some(original_payload) = self.payloads.get(&response.base_block_hash) else {
             warn!(%block_hash, "could not fetch original payload for merged block");
-            return;
+            return false;
         };
 
         let Some(base_block_receive_ns) = original_payload.receive_ns() else {
             warn!(%block_hash, "original payload for merged block has no receive timestamp");
-            return;
+            return false;
         };
         let original_payload_and_blobs = original_payload.payload_and_blobs();
         let original_value = *original_payload.value();
@@ -491,9 +491,10 @@ impl<B: BidAdjustor> Context<B> {
             .ok()
         else {
             warn!(%block_hash, "failed to prepare merged payload for storage");
-            return;
+            return false;
         };
         self.payloads.insert(block_hash, payload);
+        true
     }
 }
 

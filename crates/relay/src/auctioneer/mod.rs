@@ -552,8 +552,7 @@ impl State {
             }
 
             (State::Sorting(slot_data), Event::MergeResult((_, result))) => match result {
-                Ok(response) => {
-                    ctx.handle_merge_response(&response);
+                Ok(response) if ctx.handle_merge_response(&response) => {
                     match merged_validation_request(&response, slot_data) {
                         Some(req) => {
                             if let Some(started) = ctx.sims.dispatch_merged(req, response) {
@@ -570,6 +569,7 @@ impl State {
                         }
                     }
                 }
+                Ok(_) => {}
                 Err(err) => {
                     error!(%err, bid_slot =% slot_data.bid_slot, "failed to merge block");
                 }
