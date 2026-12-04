@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use alloy_primitives::{B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use axum::{
     Extension,
     extract::{
@@ -18,11 +18,14 @@ use axum::{
 };
 use helix_common::{
     GET_HEADER_REQUEST_CUTOFF_MS, GetHeaderTrace, RequestTimings,
-    api::{HEADER_START_TIME_UNIX_MS, proposer_api::GetHeaderParams},
+    api::{
+        HEADER_START_TIME_UNIX_MS, builder_api::BuilderGetValidatorsResponseEntry,
+        proposer_api::GetHeaderParams,
+    },
     api_provider::{ApiProvider, header_u64},
     utils::{extract_request_id, utcnow_ms, utcnow_ns},
 };
-use helix_types::{ForkName, SignedBuilderBid};
+use helix_types::{ForkName, SignedBuilderBid, Slot};
 use http::HeaderMap;
 use ssz::Encode;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -31,10 +34,11 @@ use tracing::{Instrument, debug, error, info, trace, warn};
 use super::{
     ProposerApi,
     error::ProposerApiError,
-    get_header::{ValidatedHeaderRequest, resign_builder_bid},
+    get_header::{SignedBidCache, ValidatedHeaderRequest, resign_builder_bid},
 };
 use crate::{
     api::{Api, router::Terminating},
+    auctioneer::PayloadEntry,
     spine::messages::GetHeaderServed,
 };
 
@@ -55,69 +59,18 @@ impl<A: Api> ProposerApi<A> {
     ) -> Result<impl IntoResponse, ProposerApiError> {
         trace!("starting call");
 
-        let config = &proposer_api.relay_config.header_stream;
-
         let (head_slot, duty) = proposer_api.curr_slot_info.slot_info();
-        let ValidatedHeaderRequest {
-            ms_into_slot,
-            validation_complete_ns,
-            user_agent,
-            is_mev_boost,
-            timeout_ms,
-            ip_addr,
-            ..
-        } = proposer_api.validate_header_request(
-            head_slot,
-            duty.as_ref(),
-            &params,
-            &headers,
-            &terminating,
-        )?;
-        // Validation refuses a slot without a duty.
-        let Some(duty) = duty else { return Err(ProposerApiError::ProposerNotRegistered) };
-        let preferences = duty.entry.preferences;
-
-        proposer_api
-            .api_provider
-            .admit_header_stream(&params, &headers, &preferences, config)
-            .map_err(|reason| {
-                warn!(slot = params.slot, proposer = %params.pubkey, reason, "refusing header stream");
-                ProposerApiError::StreamNotAdmitted
-            })?;
+        let admitted =
+            proposer_api.admit_stream(head_slot, duty.as_ref(), &params, &headers, &terminating)?;
 
         let trace = GetHeaderTrace {
             receive: timings.on_receive_ns,
-            validation_complete: validation_complete_ns,
+            validation_complete: admitted.validation_complete_ns,
             ..Default::default()
         };
-
-        let Some(timeout_ms) = timeout_ms else {
-            return Err(ProposerApiError::InvalidGetHeader("missing or invalid x-timeout-ms"));
-        };
-
-        let handshake_ms = header_u64(&headers, HEADER_START_TIME_UNIX_MS)
-            .map(|start_time_ms| utcnow_ms().saturating_sub(start_time_ms))
-            .unwrap_or(0);
-
-        let window = stream_window(timeout_ms, handshake_ms, ms_into_slot);
-
         let now = Instant::now();
-        let end = now + window;
-        let start = now + window.saturating_sub(Duration::from_millis(config.stream_for_ms));
-        let interval = Duration::from_millis(config.interval_ms);
-
-        let fork = proposer_api.chain_info.fork_at_slot(params.slot.into());
-
-        info!(
-            ms_into_slot,
-            is_mev_boost,
-            timeout_ms,
-            handshake_ms,
-            ?fork,
-            start_in_ms = (start - now).as_millis(),
-            window_ms = (end - start).as_millis(),
-            "accepting header stream"
-        );
+        let AdmittedStream { fork, is_mev_boost, user_agent, ip_addr, interval, .. } = admitted;
+        let (start, end) = (now + admitted.start_in, now + admitted.window);
 
         let stream = HeaderStream {
             api: proposer_api,
@@ -138,6 +91,177 @@ impl<A: Api> ProposerApi<A> {
             .on_failed_upgrade(|error| warn!(%error, "header stream upgrade failed"))
             .on_upgrade(move |socket| stream.run(socket).in_current_span()))
     }
+}
+
+/// A header stream that passed validation: who it is for and when it runs.
+pub(super) struct AdmittedStream {
+    pub fork: ForkName,
+    pub is_mev_boost: bool,
+    pub user_agent: Option<String>,
+    pub ip_addr: Option<IpAddr>,
+    pub validation_complete_ns: u64,
+    /// From now until the first bid is asked for.
+    pub start_in: Duration,
+    /// From now until the stream ends.
+    pub window: Duration,
+    /// Between one bid being asked for and the next.
+    pub interval: Duration,
+}
+
+impl<A: Api> ProposerApi<A> {
+    /// `head_slot` and `duty` are the chain's head and the duty of the slot after it, as
+    /// the housekeeper last announced them.
+    pub(super) fn admit_stream(
+        &self,
+        head_slot: Slot,
+        duty: Option<&BuilderGetValidatorsResponseEntry>,
+        params: &GetHeaderParams,
+        headers: &HeaderMap,
+        terminating: &AtomicBool,
+    ) -> Result<AdmittedStream, ProposerApiError> {
+        let config = &self.relay_config.header_stream;
+
+        let ValidatedHeaderRequest {
+            ms_into_slot,
+            validation_complete_ns,
+            user_agent,
+            is_mev_boost,
+            timeout_ms,
+            ip_addr,
+            ..
+        } = self.validate_header_request(head_slot, duty, params, headers, terminating)?;
+        // Validation refuses a slot without a duty.
+        let Some(duty) = duty else { return Err(ProposerApiError::ProposerNotRegistered) };
+
+        self.api_provider
+            .admit_header_stream(params, headers, &duty.entry.preferences, config)
+            .map_err(|reason| {
+                warn!(slot = params.slot, proposer = %params.pubkey, reason, "refusing header stream");
+                ProposerApiError::StreamNotAdmitted
+            })?;
+
+        let Some(timeout_ms) = timeout_ms else {
+            return Err(ProposerApiError::InvalidGetHeader("missing or invalid x-timeout-ms"));
+        };
+
+        let handshake_ms = header_u64(headers, HEADER_START_TIME_UNIX_MS)
+            .map(|start_time_ms| utcnow_ms().saturating_sub(start_time_ms))
+            .unwrap_or(0);
+
+        let window = stream_window(timeout_ms, handshake_ms, ms_into_slot);
+        let start_in = window.saturating_sub(Duration::from_millis(config.stream_for_ms));
+        let fork = self.chain_info.fork_at_slot(params.slot.into());
+
+        info!(
+            ms_into_slot,
+            is_mev_boost,
+            timeout_ms,
+            handshake_ms,
+            ?fork,
+            start_in_ms = start_in.as_millis(),
+            window_ms = (window - start_in).as_millis(),
+            "accepting header stream"
+        );
+
+        Ok(AdmittedStream {
+            fork,
+            is_mev_boost,
+            user_agent,
+            ip_addr,
+            validation_complete_ns,
+            start_in,
+            window,
+            interval: Duration::from_millis(config.interval_ms),
+        })
+    }
+
+    /// Signs the bid and frames it for the proposer. Record it with [`Self::record_streamed`]
+    /// once the frame is on its way.
+    pub(super) fn frame_bid(
+        &self,
+        bid: PayloadEntry,
+        params: GetHeaderParams,
+        fork: ForkName,
+        mut trace: GetHeaderTrace,
+        is_mev_boost: bool,
+        ip_addr: Option<IpAddr>,
+        signed: Option<&mut SignedBidCache>,
+    ) -> StreamedBid {
+        trace.best_bid_fetched = utcnow_ns();
+
+        let block_hash = *bid.block_hash();
+        let value = *bid.value();
+        let ep = bid.execution_payload();
+        let proposer_fee_recipient = ep.fee_recipient;
+        let block_number = ep.block_number;
+        let extra_data = ep.extra_data.to_vec();
+        let builder_pubkey = *bid.bid_data_ref().builder_pubkey;
+
+        let key = bid.receive_ns().map(|received| (block_hash, value, received));
+        let sign = || resign_builder_bid(bid.into_builder_bid_slow(), &self.signing_context, fork);
+        let signed_bid = match signed {
+            Some(cache) => cache.get_or_sign(key, sign),
+            None => sign(),
+        };
+
+        StreamedBid {
+            frame: build_frame(fork, &signed_bid.data),
+            served: GetHeaderServed {
+                slot: params.slot,
+                receive_ns: trace.receive,
+                best_bid_fetched_ns: trace.best_bid_fetched,
+                block_hash,
+                value,
+                builder_pubkey,
+                proposer_ip: GetHeaderServed::ip_octets(ip_addr),
+                is_mev_boost,
+                streamed: true,
+                proposer_pubkey: params.pubkey,
+                _pad: [0; 6],
+            },
+            trace,
+            proposer_fee_recipient,
+            block_number,
+            extra_data,
+        }
+    }
+
+    /// Records a bid as served to the stream it was framed for.
+    pub(super) fn record_streamed(
+        &self,
+        bid: StreamedBid,
+        params: GetHeaderParams,
+        user_agent: Option<String>,
+        peer: SocketAddr,
+    ) {
+        let served = bid.served;
+        info!(block_hash = %served.block_hash, value = ?served.value, "streamed bid");
+        self.api_provider.on_header_served(served, peer, &self.header_served);
+
+        // TODO: we might want to save these separately with less data?
+        self.db.save_get_header_call(
+            params,
+            served.block_hash,
+            served.value,
+            bid.trace,
+            served.is_mev_boost,
+            user_agent,
+            served.builder_pubkey,
+            bid.proposer_fee_recipient,
+            bid.block_number,
+            bid.extra_data,
+        );
+    }
+}
+
+/// A bid framed for one stream, with what recording it as served needs.
+pub(super) struct StreamedBid {
+    pub(super) frame: Vec<u8>,
+    served: GetHeaderServed,
+    trace: GetHeaderTrace,
+    proposer_fee_recipient: Address,
+    block_number: u64,
+    extra_data: Vec<u8>,
 }
 
 /// Per-connection state, moved into the task that owns the upgraded socket.
@@ -224,61 +348,27 @@ impl<A: Api> HeaderStream<A> {
             return SendResult::Skipped;
         }
 
-        let mut trace = self.trace;
-        trace.best_bid_fetched = utcnow_ns();
-
-        let ep = bid.execution_payload();
-        let proposer_fee_recipient = ep.fee_recipient;
-        let block_number = ep.block_number;
-        let extra_data = ep.extra_data.to_vec();
-        let builder_pubkey = *bid.bid_data_ref().builder_pubkey;
-
-        // TODO: time these
-        let signed_bid =
-            resign_builder_bid(bid.into_builder_bid_slow(), &self.api.signing_context, self.fork);
-
-        let frame = build_frame(self.fork, &signed_bid.data);
+        let mut bid = self.api.frame_bid(
+            bid,
+            self.params,
+            self.fork,
+            self.trace,
+            self.is_mev_boost,
+            self.ip_addr,
+            None,
+        );
+        let frame = std::mem::take(&mut bid.frame);
         if let Err(err) = socket.send(Message::binary(frame)).await {
             debug!(%err, "failed to send bid");
             return SendResult::Closed;
         }
-
-        info!(%block_hash, ?value, "streamed bid");
-
-        let served = GetHeaderServed {
-            slot: self.params.slot,
-            receive_ns: trace.receive,
-            best_bid_fetched_ns: trace.best_bid_fetched,
-            block_hash,
-            value,
-            builder_pubkey,
-            proposer_ip: GetHeaderServed::ip_octets(self.ip_addr),
-            is_mev_boost: self.is_mev_boost,
-            streamed: true,
-            proposer_pubkey: self.params.pubkey,
-            _pad: [0; 6],
-        };
-        self.api.api_provider.on_header_served(served, self.peer, &self.api.header_served);
-
-        // TODO: we might want to save these separately with less data?
-        self.api.db.save_get_header_call(
-            self.params,
-            block_hash,
-            value,
-            trace,
-            self.is_mev_boost,
-            self.user_agent.clone(),
-            builder_pubkey,
-            proposer_fee_recipient,
-            block_number,
-            extra_data,
-        );
+        self.api.record_streamed(bid, self.params, self.user_agent.clone(), self.peer);
 
         SendResult::Bid
     }
 }
 
-fn stream_window(timeout_ms: u64, handshake_ms: u64, ms_into_slot: u64) -> Duration {
+pub(super) fn stream_window(timeout_ms: u64, handshake_ms: u64, ms_into_slot: u64) -> Duration {
     Duration::from_millis(
         timeout_ms
             .saturating_sub(handshake_ms)
