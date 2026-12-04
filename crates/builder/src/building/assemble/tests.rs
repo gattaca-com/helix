@@ -167,6 +167,7 @@ impl Fixture {
             8,
             Arc::new(helix_common::FxDashSet::default()),
             1,
+            0,
             None,
         )
     }

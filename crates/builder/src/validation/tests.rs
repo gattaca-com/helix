@@ -157,6 +157,7 @@ impl Fixture {
             WINDOW,
             self.disallow.clone(),
             1,
+            0,
             None,
         )
     }
