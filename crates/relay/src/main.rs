@@ -118,6 +118,7 @@ async fn run(
     );
 
     config.block_merging_config.validate()?;
+    config.validate_request_auth_data()?;
 
     let known_validators_loaded = Arc::new(AtomicBool::default());
     let local_cache = Arc::new(LocalCache::new());
