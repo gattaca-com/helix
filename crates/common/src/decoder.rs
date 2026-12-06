@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use flate2::read::GzDecoder;
 use flux_profiler::timed;
 use flux_versioned_types::ByteStable;
+use helix_telemetry::{PayloadCompression, PayloadEncoding};
 use helix_types::{
     BidAdjustmentData, BlockMergingData, BlockMergingDataV2, BlsPublicKeyBytes, Compression,
     DehydratedBidSubmission, DehydratedBidSubmissionFulu, DehydratedBidSubmissionFuluV1,
@@ -202,6 +203,23 @@ pub struct SubmissionDecoderParams {
 }
 
 impl SubmissionDecoderParams {
+    pub fn payload_compression(&self) -> PayloadCompression {
+        match self.compression {
+            Compression::None => PayloadCompression::None,
+            Compression::Gzip => PayloadCompression::Gzip,
+            Compression::Zstd => PayloadCompression::Zstd,
+        }
+    }
+
+    pub fn payload_encoding(&self) -> PayloadEncoding {
+        match self.encoding {
+            Encoding::Json => PayloadEncoding::Json,
+            Encoding::Ssz => PayloadEncoding::Ssz,
+        }
+    }
+}
+
+impl SubmissionDecoderParams {
     /// Uncompressed SSZ bytes of the fork's plain submission shape, with no
     /// sidecars. This is what the relay re-encodes for an SSZ simulator.
     pub fn plain(fork_name: ForkName) -> Self {
@@ -347,6 +365,21 @@ impl SubmissionDecoder {
 
     pub fn fork_name(&self) -> ForkName {
         self.fork_name
+    }
+
+    /// Zero when the payload was not compressed.
+    pub fn bytes_after_decompress(&self) -> usize {
+        self.bytes_after_decompress
+    }
+
+    pub fn decompress_latency(&self) -> Duration {
+        self.decompress_latency
+    }
+
+    /// What the decoder reserved before decompressing: the payload's declared size, or a
+    /// guess when it declared none.
+    pub fn estimated_decompress(&self) -> usize {
+        self.estimated_decompress
     }
 
     pub fn peek_slot_and_builder(&self, payload: &[u8]) -> Option<(u64, BlsPublicKeyBytes)> {

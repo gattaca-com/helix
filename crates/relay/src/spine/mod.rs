@@ -53,6 +53,10 @@ pub struct HelixSpine {
     #[queue(size(2usize.pow(16)))]
     pub submission_handled: SpineQueue<messages::SubmissionHandled>,
 
+    /// Decoders and auctioneer → DataGatherer: each submission refused before simulation.
+    #[queue(size(2usize.pow(14)))]
+    pub submission_rejected: SpineQueue<messages::SubmissionRejected>,
+
     /// HousekeeperTile → all consumers.
     #[queue(size(2usize.pow(6)), gather)]
     pub housekeeper_slot: SpineQueue<messages::SlotMsg>,

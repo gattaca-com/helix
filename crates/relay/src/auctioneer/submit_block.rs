@@ -26,7 +26,10 @@ use crate::{
     simulator::{SimPriority, ValidationRequest, ValidationResult},
     spine::{
         HelixSpineProducers,
-        messages::{BidUpdate, SimUpdate, SubmissionHandled, SubmissionOutcome},
+        messages::{
+            BidUpdate, RejectStage, SimUpdate, SubmissionHandled, SubmissionOutcome,
+            SubmissionRejected,
+        },
     },
 };
 
@@ -82,6 +85,12 @@ impl<B: BidAdjustor> Context<B> {
                             (&e).into(),
                         ])
                         .inc();
+                    producers.produce(SubmissionRejected::new(
+                        submission_id,
+                        *submission_data.submission.builder_pubkey(),
+                        RejectStage::Validation,
+                        (&e).into(),
+                    ));
                     // The auctioneer's hydration cache must still learn this submission's
                     // txs, blobs and withdrawals, otherwise subsequent submissions
                     // referencing them fail.
@@ -176,6 +185,12 @@ impl<B: BidAdjustor> Context<B> {
                             e.category(),
                         ])
                         .inc();
+                    producers.produce(SubmissionRejected::new(
+                        submission_id,
+                        *submission_data.submission.builder_pubkey(),
+                        RejectStage::Hydration,
+                        e.category(),
+                    ));
                     send_submission_result(
                         producers,
                         &self.future_results,

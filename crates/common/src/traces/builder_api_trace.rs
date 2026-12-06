@@ -23,6 +23,16 @@ versioned_struct!(SubmissionTrace =>
     /// extern "C" queues, and `Option` has no guaranteed layout.
     pub metadata: ArrayStr<128>,
     }
+
+    #[derive(Default)]
+    #[type_hash_lock(hash = 13505264955679569225)]
+    SubmissionTraceV2 {
+        add {
+            /// When the client says it sent the submission, on its own clock; zero when
+            /// it did not say.
+            pub client_send_ns: Nanos = Nanos(0)
+        }
+    }
 );
 
 impl SubmissionTrace {

@@ -222,6 +222,7 @@ impl Tile<HelixSpine> for BidSubmissionTcpListener {
                     let trace = SubmissionTrace {
                         receive_ns: Nanos(now),
                         read_body_ns: Nanos(now),
+                        client_send_ns: send_ts,
                         ..Default::default()
                     };
 

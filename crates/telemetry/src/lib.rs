@@ -47,7 +47,126 @@ versioned_telemetry!(DecodedSubmission, persist = "Helix.Submission.Decoded" =>
             pub payload_bytes: u32 = 0
         }
     }
+
+    /// Adds the client's send time and how the payload was encoded, compressed and
+    /// verified, all zero or the default when migrated from V2.
+    #[derive(Default)]
+    #[type_hash_lock(hash = 15590098382879282708)]
+    DecodedSubmissionV3 {
+        add {
+            /// When the client says it sent the submission, on its own clock; zero when
+            /// it did not say.
+            pub client_send_ns: Nanos = Nanos(0),
+            pub decompressed_bytes: u32 = 0,
+            pub decompress_ns: u32 = 0,
+            /// What the decoder reserved before decompressing: the payload's declared
+            /// size, or a guess when it declared none.
+            pub size_hint_bytes: u32 = 0,
+            /// Signature verification, zero when it was skipped.
+            pub sigverify_ns: u32 = 0,
+            pub compression: PayloadCompression = PayloadCompression::None,
+            pub encoding: PayloadEncoding = PayloadEncoding::Json,
+            pub _pad2: [u8; 6] = [0; 6]
+        }
+    }
 );
+
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    TypeHash,
+    ByteStable,
+    TelemetrySchema,
+)]
+#[byte_stable(crate = "::flux_versioned_types::byte_stable")]
+pub enum PayloadCompression {
+    #[default]
+    None = 0,
+    Gzip = 1,
+    Zstd = 2,
+}
+
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    TypeHash,
+    ByteStable,
+    TelemetrySchema,
+)]
+#[byte_stable(crate = "::flux_versioned_types::byte_stable")]
+pub enum PayloadEncoding {
+    #[default]
+    Json = 0,
+    Ssz = 1,
+}
+
+versioned_telemetry!(SubmissionRejected, persist = "Helix.Submission.Rejected" =>
+    /// A submission refused before simulation, whichever tile refused it.
+    #[derive(Default)]
+    #[type_hash_lock(hash = 4705232786724572320)]
+    SubmissionRejectedV1 {
+        pub submission_id: Uuid,
+        /// The connection's registered builder for a decode failure, zero when unknown.
+        pub builder_pubkey: BlsPublicKeyBytes,
+        /// The error's category, as in `submission_rejects_total`.
+        pub reason: ArrayStr<32>,
+        pub stage: RejectStage,
+        pub _pad: [u8; 7],
+    }
+);
+
+impl SubmissionRejected {
+    pub fn new(
+        submission_id: Uuid,
+        builder_pubkey: BlsPublicKeyBytes,
+        stage: RejectStage,
+        reason: &str,
+    ) -> Self {
+        Self {
+            submission_id,
+            builder_pubkey,
+            reason: ArrayStr::from_str_truncate(reason),
+            stage,
+            ..Default::default()
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    TypeHash,
+    ByteStable,
+    TelemetrySchema,
+)]
+#[byte_stable(crate = "::flux_versioned_types::byte_stable")]
+pub enum RejectStage {
+    #[default]
+    Decode = 0,
+    Validation = 1,
+    Hydration = 2,
+}
 
 versioned_telemetry!(MergedBlockMsg, persist = "Helix.BlockMerge.Merged" =>
     /// BlockMergingTile → Auctioneer: position in `SharedVector<BlockMergeResponse>`.

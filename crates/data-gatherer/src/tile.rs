@@ -9,7 +9,7 @@ use helix_relay::{HelixSpine, NewBidSubmission, NewTcpBidSubmission, read_spine_
 use helix_telemetry::{
     BidUpdate, DecodedSubmission, GetHeaderServed, GetHeaderTimedOut, GetPayloadAnswered,
     MergedBlockMsg, ProposerRegistered, ProposerRequest, RegistrationsAnswered,
-    SimPreviousSlotDrops, SimUpdate, SlotMsg, SubmissionHandled,
+    SimPreviousSlotDrops, SimUpdate, SlotMsg, SubmissionHandled, SubmissionRejected,
 };
 use tracing::info;
 
@@ -284,6 +284,9 @@ impl Tile<HelixSpine> for DataGatherer {
         });
 
         adapter.consume_internal_message(|msg: &mut InternalMessage<SubmissionHandled>, _| {
+            self.cache.push(msg);
+        });
+        adapter.consume_internal_message(|msg: &mut InternalMessage<SubmissionRejected>, _| {
             self.cache.push(msg);
         });
 

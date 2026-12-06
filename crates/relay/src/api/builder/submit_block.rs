@@ -53,7 +53,9 @@ impl<A: Api> BuilderApi<A> {
             .map(|s| ArrayStr::from_str_truncate(&s))
             .unwrap_or_default();
 
-        observe_client_to_server_latency(&headers, trace.receive_ns.0);
+        if let Some(send_ts) = observe_client_to_server_latency(&headers, trace.receive_ns.0) {
+            trace.client_send_ns = send_ts;
+        }
 
         let header = InternalBidSubmissionHeader::from_http_headers(id, headers);
 
@@ -101,12 +103,10 @@ impl<A: Api> BuilderApi<A> {
     }
 }
 
-fn observe_client_to_server_latency(headers: &HeaderMap, receive_ns: u64) {
-    if let Some(send_ts) = headers.get(HEADER_SEND_TS) &&
-        let Some(send_ts) = send_ts.to_str().ok().and_then(Nanos::from_rfc3339)
-    {
-        SUB_CLIENT_TO_SERVER_LATENCY
-            .with_label_values(&["http"])
-            .observe((receive_ns.saturating_sub(send_ts.0) / 1000) as f64);
-    }
+fn observe_client_to_server_latency(headers: &HeaderMap, receive_ns: u64) -> Option<Nanos> {
+    let send_ts = headers.get(HEADER_SEND_TS)?.to_str().ok().and_then(Nanos::from_rfc3339)?;
+    SUB_CLIENT_TO_SERVER_LATENCY
+        .with_label_values(&["http"])
+        .observe((receive_ns.saturating_sub(send_ts.0) / 1000) as f64);
+    Some(send_ts)
 }

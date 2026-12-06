@@ -37,7 +37,10 @@ use crate::{
     housekeeper::SlotUpdate,
     spine::{
         HelixSpineProducers,
-        messages::{DecodedSubmission, NewBidSubmission, NewTcpBidSubmission, SlotMsg},
+        messages::{
+            DecodedSubmission, NewBidSubmission, NewTcpBidSubmission, RejectStage, SlotMsg,
+            SubmissionRejected,
+        },
     },
 };
 
@@ -78,10 +81,14 @@ impl Lane {
 }
 
 /// What one decode took, carried from the read to the publish.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct DecodeCost {
     start_ns: u64,
     payload_bytes: u32,
+    decompressed_bytes: u32,
+    decompress_ns: u32,
+    size_hint_bytes: u32,
+    sigverify_ns: u32,
 }
 
 impl Borrow<NewBidSubmission> for NewTcpBidSubmission {
@@ -135,7 +142,11 @@ impl DecoderTile {
             |msg: &InternalMessage<T>, dcache_payload, _| {
                 let new_bid: &NewBidSubmission = (**msg).borrow();
                 let payload = &dcache_payload[new_bid.payload_offset..];
-                let decode_start_ns = utcnow_ns();
+                let mut cost = DecodeCost {
+                    start_ns: utcnow_ns(),
+                    payload_bytes: payload.len() as u32,
+                    ..Default::default()
+                };
                 let result = DecoderTile::handle_block_submission(
                     &self.cache,
                     &self.chain_info,
@@ -147,17 +158,19 @@ impl DecoderTile {
                     new_bid.trace,
                     new_bid.expected_pubkey(),
                     self.bid_slot,
-                    decode_start_ns,
+                    &mut cost,
                 );
-                (result, DecodeCost {
-                    start_ns: decode_start_ns,
-                    payload_bytes: payload.len() as u32,
-                })
+                (result, cost)
             },
             |res, producers| match res {
                 DCacheRead::Ok((msg, (result, cost))) => {
                     let new_bid: &NewBidSubmission = (*msg).borrow();
-                    self.record_decode_result(&result, new_bid.expected_pubkey());
+                    self.record_decode_result(
+                        &result,
+                        new_bid.header.submission_id,
+                        new_bid.expected_pubkey(),
+                        producers,
+                    );
                     Self::handle_result(
                         &self.decoded,
                         &self.future_results,
@@ -173,7 +186,9 @@ impl DecoderTile {
                     warn!(id = %new_bid.header.submission_id, "bid submission payload lost");
                     self.record_decode_result(
                         &Err(BuilderApiError::InternalError),
+                        new_bid.header.submission_id,
                         new_bid.expected_pubkey(),
+                        producers,
                     );
                     send_submission_result(
                         producers,
@@ -246,7 +261,9 @@ impl DecoderTile {
     fn record_decode_result(
         &self,
         result: &Result<SubmissionData, BuilderApiError>,
+        submission_id: Uuid,
         expected_pubkey: Option<&BlsPublicKeyBytes>,
+        producers: &mut HelixSpineProducers,
     ) {
         let mut stats = self.stats.borrow_mut();
         match result {
@@ -260,6 +277,12 @@ impl DecoderTile {
                         e.category(),
                     ])
                     .inc();
+                producers.produce(SubmissionRejected::new(
+                    submission_id,
+                    expected_pubkey.copied().unwrap_or_default(),
+                    RejectStage::Decode,
+                    e.category(),
+                ));
             }
         }
     }
@@ -277,9 +300,9 @@ impl DecoderTile {
         mut trace: SubmissionTrace,
         expected_pubkey: Option<&BlsPublicKeyBytes>,
         bid_slot: u64,
-        decode_start_ns: u64,
+        cost: &mut DecodeCost,
     ) -> Result<SubmissionData, BuilderApiError> {
-        record_submission_step_ns(&SUB_STEP_RECV_WORKER, trace.receive_ns.0, decode_start_ns);
+        record_submission_step_ns(&SUB_STEP_RECV_WORKER, trace.receive_ns.0, cost.start_ns);
         let (
             submission,
             withdrawals_root,
@@ -297,6 +320,7 @@ impl DecoderTile {
             buffer,
             &mut trace,
             bid_slot,
+            cost,
         )?;
 
         let merge_data_denied =
@@ -348,6 +372,7 @@ impl DecoderTile {
         buffer: &mut Vec<u8>,
         trace: &mut SubmissionTrace,
         bid_slot: u64,
+        cost: &mut DecodeCost,
     ) -> Result<
         (
             Submission,
@@ -399,8 +424,11 @@ impl DecoderTile {
             cache.check_submission_version(builder, bid_slot, version)?;
         }
 
-        let (submission, merging_data, bid_adjustment_data) =
-            decoder.decode_at(payload, buffer, chain_info)?;
+        let decoded = decoder.decode_at(payload, buffer, chain_info);
+        cost.decompressed_bytes = decoder.bytes_after_decompress() as u32;
+        cost.decompress_ns = decoder.decompress_latency().as_nanos() as u32;
+        cost.size_hint_bytes = decoder.estimated_decompress() as u32;
+        let (submission, merging_data, bid_adjustment_data) = decoded?;
         decoder_params.fork_name = decoder.fork_name();
 
         trace.decoded_ns = Nanos::now();
@@ -419,7 +447,8 @@ impl DecoderTile {
 
         match submission {
             Submission::Full(ref signed_bid_submission) => {
-                verify_and_validate(signed_bid_submission, skip_sigverify, chain_info)?;
+                cost.sigverify_ns =
+                    verify_and_validate(signed_bid_submission, skip_sigverify, chain_info)?;
             }
             Submission::Dehydrated { .. } => {
                 if !skip_sigverify {
@@ -462,6 +491,13 @@ impl DecoderTile {
                     read_body_ns: submission.trace.read_body_ns,
                     decode_start_ns: Nanos(cost.start_ns),
                     payload_bytes: cost.payload_bytes,
+                    client_send_ns: submission.trace.client_send_ns,
+                    decompressed_bytes: cost.decompressed_bytes,
+                    decompress_ns: cost.decompress_ns,
+                    size_hint_bytes: cost.size_hint_bytes,
+                    sigverify_ns: cost.sigverify_ns,
+                    compression: submission.decoder_params.payload_compression(),
+                    encoding: submission.decoder_params.payload_encoding(),
                     ..Default::default()
                 };
                 let decoded_submission_id = decoded.push(submission);
@@ -486,16 +522,20 @@ impl DecoderTile {
 }
 
 #[timed]
+/// Returns how long the signature took to verify, zero when skipped.
 fn verify_and_validate(
     submission: &SignedBidSubmission,
     skip_sigverify: bool,
     chain_info: &ChainInfo,
-) -> Result<(), BuilderApiError> {
+) -> Result<u32, BuilderApiError> {
+    let mut sigverify_ns = 0;
     if !skip_sigverify {
         let start_sig = Nanos::now();
         submission.verify_signature(chain_info.builder_domain)?;
-        record_submission_step(&SUB_STEP_SIGNATURE, start_sig.elapsed());
+        let elapsed = start_sig.elapsed();
+        record_submission_step(&SUB_STEP_SIGNATURE, elapsed);
+        sigverify_ns = elapsed.0 as u32;
     }
     submission.validate_lengths(chain_info.max_blobs_per_block())?;
-    Ok(())
+    Ok(sigverify_ns)
 }

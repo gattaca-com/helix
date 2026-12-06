@@ -1,13 +1,14 @@
 use flux::type_hash_derive::type_hash_lock;
 use flux_utils::ArrayStr;
 use flux_versioned_types::versioned_struct;
-use helix_common::SubmissionTrace;
+use helix_common::{SubmissionTraceV1, SubmissionTraceV2};
 use helix_tcp_types::Status;
 pub use helix_telemetry::{
     BidUpdate, DecodedSubmission, GetHeaderServed, GetHeaderTimedOut, GetPayloadAnswered,
     MergedBlockMsg, ProposerRegistered, ProposerRequest, ProposerRequestKind, RegistrationOutcome,
-    RegistrationsAnswered, SimFinished, SimPreviousSlotDrops, SimStarted, SimTxIncluded, SimUpdate,
-    SlotMsg, SubmissionHandled, SubmissionOutcome, TopBidUpdate,
+    RegistrationsAnswered, RejectStage, SimFinished, SimPreviousSlotDrops, SimStarted,
+    SimTxIncluded, SimUpdate, SlotMsg, SubmissionHandled, SubmissionOutcome, SubmissionRejected,
+    TopBidUpdate,
 };
 use helix_types::BlsPublicKeyBytes;
 use http::StatusCode;
@@ -25,7 +26,7 @@ versioned_struct!(NewBidSubmission =>
         pub payload_offset: usize,
         pub submission_ref: SubmissionRef,
         pub header: InternalBidSubmissionHeader,
-        pub trace: SubmissionTrace,
+        pub trace: SubmissionTraceV1,
         // `Option<BlsPublicKeyBytes>` would make this type FFI-unsafe for the
         // spine's extern "C" queue functions (no niche to encode `None`), so
         // absence is tracked out of band here.
@@ -33,12 +34,27 @@ versioned_struct!(NewBidSubmission =>
         pub has_expected_pubkey: bool,
         pub _pad: [u8; 7],
     }
+
+    #[derive(Default)]
+    #[type_hash_lock(hash = 9162964210591552132)]
+    NewBidSubmissionV2 {
+        modify {
+            trace: SubmissionTraceV2 = |v: SubmissionTraceV1| v.into()
+        }
+    }
 );
 
 versioned_struct!(NewTcpBidSubmission =>
     #[type_hash_lock(hash = 2065262409252429600)]
     NewTcpBidSubmissionV1 {
-        pub inner: NewBidSubmission,
+        pub inner: NewBidSubmissionV1,
+    }
+
+    #[type_hash_lock(hash = 2007534450080406362)]
+    NewTcpBidSubmissionV2 {
+        modify {
+            inner: NewBidSubmissionV2 = |v: NewBidSubmissionV1| v.into()
+        }
     }
 );
 
