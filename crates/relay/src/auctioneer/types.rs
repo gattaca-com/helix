@@ -1,7 +1,7 @@
 use std::{ops::Deref, sync::Arc, time::Instant};
 
 use alloy_primitives::{Address, B256, U256};
-use flux::type_hash_derive::type_hash_lock;
+use flux::{timing::Nanos, type_hash_derive::type_hash_lock};
 use flux_utils::ArrayStr;
 use flux_versioned_types::{versioned_enum, versioned_struct};
 use helix_common::{
@@ -38,6 +38,7 @@ use crate::{
     auctioneer::MergeResult,
     gossip::BroadcastPayloadParams,
     simulator::ValidationResult,
+    spine::messages::{SubmissionHandled, SubmissionOutcome},
 };
 
 versioned_enum!(SubmissionRefKind =>
@@ -290,6 +291,20 @@ impl Deref for SubmissionData {
 
     fn deref(&self) -> &Self::Target {
         &self.submission
+    }
+}
+
+impl SubmissionData {
+    /// Arrived while the auctioneer was not sorting, so handled no further.
+    pub fn not_sorting(&self, loop_ns: Nanos) -> SubmissionHandled {
+        SubmissionHandled {
+            submission_id: self.submission_id,
+            block_hash: *self.block_hash(),
+            loop_ns,
+            finished_ns: Nanos::now(),
+            outcome: SubmissionOutcome::NotSorting,
+            ..Default::default()
+        }
     }
 }
 

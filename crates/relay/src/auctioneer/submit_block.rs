@@ -13,7 +13,7 @@ use helix_common::{
     record_submission_step,
 };
 use helix_types::{SignedBidSubmission, Submission};
-use tracing::{error, trace};
+use tracing::error;
 
 use crate::{
     api::builder::error::BuilderApiError,
@@ -26,7 +26,7 @@ use crate::{
     simulator::{SimPriority, ValidationRequest, ValidationResult},
     spine::{
         HelixSpineProducers,
-        messages::{BidUpdate, SimUpdate},
+        messages::{BidUpdate, SimUpdate, SubmissionHandled, SubmissionOutcome},
     },
 };
 
@@ -36,19 +36,45 @@ impl<B: BidAdjustor> Context<B> {
         &mut self,
         submission_data: &SubmissionData,
         slot_data: &SlotData,
+        loop_ns: Nanos,
+        producers: &mut HelixSpineProducers,
+    ) {
+        let mut handled = SubmissionHandled {
+            submission_id: submission_data.submission_id,
+            block_hash: *submission_data.block_hash(),
+            loop_ns,
+            ..Default::default()
+        };
+        let builder_info = self.take_builder_info(submission_data.submission.builder_pubkey());
+        self.handle_submission_inner(
+            submission_data,
+            &builder_info,
+            slot_data,
+            &mut handled,
+            producers,
+        );
+        self.return_builder_info(builder_info);
+        handled.finished_ns = Nanos::now();
+        producers.produce(handled);
+    }
+
+    fn handle_submission_inner(
+        &mut self,
+        submission_data: &SubmissionData,
+        builder_info: &BuilderInfo,
+        slot_data: &SlotData,
+        handled: &mut SubmissionHandled,
         producers: &mut HelixSpineProducers,
     ) {
         let submission_ref = submission_data.submission_ref;
         let submission_id = submission_data.submission_id;
 
-        let builder_info = self.take_builder_info(submission_data.submission.builder_pubkey());
-
-        trace!("validating submission");
         let start_val = Nanos::now();
         let payload_attributes =
-            match self.validate_submission(submission_data, &builder_info, slot_data) {
+            match self.validate_submission(submission_data, builder_info, slot_data) {
                 Ok(v) => v,
                 Err(e) => {
+                    handled.outcome = SubmissionOutcome::ValidationFailed;
                     SUBMISSION_REJECTS
                         .with_label_values(&[
                             submission_data.submission.builder_pubkey().to_string().as_str(),
@@ -69,12 +95,11 @@ impl<B: BidAdjustor> Context<B> {
                         submission_ref,
                         Err(BuilderApiError::BidValidation(e)),
                     );
-                    self.return_builder_info(builder_info);
                     return;
                 }
             };
-        let validated = start_val.elapsed();
-        trace!("validated");
+        handled.validated_ns = Nanos::now();
+        let validated = handled.validated_ns.saturating_sub(start_val);
 
         let version = submission_data.version;
         let is_pessimistic = submission_data.is_pessimistic;
@@ -110,7 +135,7 @@ impl<B: BidAdjustor> Context<B> {
             self.should_process_optimistically(
                 is_pessimistic,
                 bid.value,
-                &builder_info,
+                builder_info,
                 slot_data,
             ) {
             let is_top_bid = self.bid_sorter.sort(bid, &mut trace, true, producers);
@@ -123,40 +148,45 @@ impl<B: BidAdjustor> Context<B> {
             (OptimisticVersion::NotOptimistic, beats_top_bid)
         };
         let is_optimistic = optimistic_version.is_optimistic();
-        record_submission_step(&SUB_STEP_VALIDATED, validated);
+        handled.sorted_ns = Nanos::now();
+        handled.is_optimistic = is_optimistic;
+        handled.is_top_bid = is_top_bid;
+        handled.is_trusted_claim = is_trusted_claim;
 
-        let (submission, maybe_tx_root) = match self.hydrate(submission_data.submission.clone()) {
-            Ok(v) => v,
-            Err(e) => {
-                // An optimistic bid is already sorted and stays there without a
-                // payload, so `get_header` serves nothing for its fork while it
-                // is the top bid.
-                error!(
-                    ?e,
-                    id = %submission_id,
-                    block_hash = %bid.block_hash,
-                    builder_pubkey = %bid.builder_pubkey,
-                    is_optimistic,
-                    "CRITICAL: hydration failed after pre-check passed"
-                );
-                SUBMISSION_REJECTS
-                    .with_label_values(&[
-                        submission_data.submission.builder_pubkey().to_string().as_str(),
-                        "hydration",
-                        e.category(),
-                    ])
-                    .inc();
-                send_submission_result(
-                    producers,
-                    &self.future_results,
-                    submission_id,
-                    submission_ref,
-                    Err(BuilderApiError::InternalError),
-                );
-                self.return_builder_info(builder_info);
-                return;
-            }
-        };
+        let (submission, maybe_tx_root) =
+            match self.hydrate(submission_data.submission.clone(), handled) {
+                Ok(v) => v,
+                Err(e) => {
+                    handled.outcome = SubmissionOutcome::HydrationFailed;
+                    // An optimistic bid is already sorted and stays there without a
+                    // payload, so `get_header` serves nothing for its fork while it
+                    // is the top bid.
+                    error!(
+                        ?e,
+                        id = %submission_id,
+                        block_hash = %bid.block_hash,
+                        builder_pubkey = %bid.builder_pubkey,
+                        is_optimistic,
+                        "CRITICAL: hydration failed after pre-check passed"
+                    );
+                    SUBMISSION_REJECTS
+                        .with_label_values(&[
+                            submission_data.submission.builder_pubkey().to_string().as_str(),
+                            "hydration",
+                            e.category(),
+                        ])
+                        .inc();
+                    send_submission_result(
+                        producers,
+                        &self.future_results,
+                        submission_id,
+                        submission_ref,
+                        Err(BuilderApiError::InternalError),
+                    );
+                    record_submission_step(&SUB_STEP_VALIDATED, validated);
+                    return;
+                }
+            };
 
         if is_optimistic {
             send_submission_result(
@@ -166,20 +196,9 @@ impl<B: BidAdjustor> Context<B> {
                 submission_ref,
                 Ok(()),
             );
+            handled.responded_ns = Nanos::now();
         }
-
-        // Created only once the top bid and the builder's response are out:
-        // the fmt layer formats every field when the span is built.
-        let span = tracing::info_span!(
-            "handle_block_submission",
-            id = %submission_id,
-            slot = submission.bid_trace().slot,
-            block_hash = %submission.bid_trace().block_hash,
-            builder_pubkey = %submission.bid_trace().builder_pubkey,
-            builder_id = %builder_info.builder_id(),
-        );
-        let _guard = span.enter();
-        self.return_builder_info(builder_info);
+        record_submission_step(&SUB_STEP_VALIDATED, validated);
 
         let req = ValidationRequest {
             priority: sim_priority(is_top_bid, is_optimistic),
@@ -437,22 +456,23 @@ impl<B: BidAdjustor> Context<B> {
     fn hydrate(
         &mut self,
         submission: Submission,
+        handled: &mut SubmissionHandled,
     ) -> Result<(SignedBidSubmission, Option<B256>), BuilderApiError> {
         match submission {
             Submission::Full(full) => Ok((full, None)),
             Submission::Dehydrated(dehydrated) => {
-                trace!("hydrating submission");
                 let start = Nanos::now();
                 let max_blobs_per_block = self.chain_info.max_blobs_per_block();
 
                 let hydrated = self.hydration_cache.hydrate(dehydrated, max_blobs_per_block)?;
 
-                trace!(
-                    tx_cache_hits = hydrated.tx_cache_hits,
-                    blob_cache_hits = hydrated.blob_cache_hits,
-                    "hydration done"
+                handled.hydrated_ns = Nanos::now();
+                handled.tx_cache_hits = hydrated.tx_cache_hits as u32;
+                handled.blob_cache_hits = hydrated.blob_cache_hits as u32;
+                record_submission_step(
+                    &SUB_STEP_HYDRATION,
+                    handled.hydrated_ns.saturating_sub(start),
                 );
-                record_submission_step(&SUB_STEP_HYDRATION, start.elapsed());
 
                 HYDRATION_TX_CACHE_HITS.inc_by(hydrated.tx_cache_hits as u64);
                 HYDRATION_BLOB_CACHE_HITS.inc_by(hydrated.blob_cache_hits as u64);

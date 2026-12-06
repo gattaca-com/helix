@@ -22,7 +22,7 @@ use std::{
 
 use alloy_primitives::B256;
 pub use builder_identity::GloasBuilderIdentity;
-use flux::{spine::SpineProducers as _, tile::Tile};
+use flux::{spine::SpineProducers as _, tile::Tile, timing::Nanos};
 use flux_profiler::timed;
 use flux_utils::SharedVector;
 pub use handle::{AuctioneerHandle, GetPayloadKind};
@@ -38,7 +38,6 @@ use helix_common::{
         SUB_STEP_DECODED_LOOP, SUB_STEP_RECV_LOOP, WORKER_QUEUE_LEN, WORKER_UTIL,
     },
     record_submission_step_ns,
-    utils::utcnow_ns,
 };
 use helix_database::handle::DbHandle;
 use helix_operator::OperatorPubSub;
@@ -429,16 +428,12 @@ impl State {
 
             // submission
             (State::Sorting(slot_data), Event::Submission { submission_data }) => {
-                let loop_ns = utcnow_ns();
+                let loop_ns = Nanos::now();
+                ctx.handle_submission(&submission_data, slot_data, loop_ns, producers);
 
-                trace!("received in auctioneer");
-
-                ctx.handle_submission(&submission_data, slot_data, producers);
-
-                trace!("finished processing");
                 let trace = &submission_data.trace;
-                record_submission_step_ns(&SUB_STEP_RECV_LOOP, trace.receive_ns.0, loop_ns);
-                record_submission_step_ns(&SUB_STEP_DECODED_LOOP, trace.decoded_ns.0, loop_ns);
+                record_submission_step_ns(&SUB_STEP_RECV_LOOP, trace.receive_ns.0, loop_ns.0);
+                record_submission_step_ns(&SUB_STEP_DECODED_LOOP, trace.decoded_ns.0, loop_ns.0);
 
                 if let Some(state) = Self::maybe_start_broacasting(ctx, slot_data) {
                     *self = state;
@@ -575,6 +570,7 @@ impl State {
 
             // late submission
             (State::Broadcasting { slot_data, .. }, Event::Submission { submission_data, .. }) => {
+                let loop_ns = Nanos::now();
                 send_submission_result(
                     producers,
                     &ctx.future_results,
@@ -585,6 +581,7 @@ impl State {
                         delivering: slot_data.bid_slot.as_u64(),
                     }),
                 );
+                producers.produce(submission_data.not_sorting(loop_ns));
             }
 
             // late get_header
@@ -633,6 +630,7 @@ impl State {
 
             // submission unregistered
             (State::Slot { bid_slot, .. }, Event::Submission { submission_data, .. }) => {
+                let loop_ns = Nanos::now();
                 if submission_data.bid_slot() == bid_slot.as_u64() {
                     // either not registered or waiting for full data from housekepper
                     send_submission_result(
@@ -656,6 +654,7 @@ impl State {
                         )),
                     );
                 }
+                producers.produce(submission_data.not_sorting(loop_ns));
             }
 
             // get_header not sorting

@@ -455,6 +455,8 @@ impl Simulators {
         debug_assert_eq!(req.submission.bid_trace().slot, self.last_bid_slot);
         if req.submission.bid_trace().slot != self.last_bid_slot {
             error!(
+                id = %req.submission_id,
+                block_hash = %req.submission.block_hash(),
                 slot = req.submission.bid_trace().slot,
                 last_bid_slot = self.last_bid_slot,
                 "sim request for unexpected slot"
@@ -588,7 +590,12 @@ impl Simulators {
         let started = sim_started_event(req.submission_id, block_hash, false, req.is_top_bid);
         sim.pending += 1;
         if !sim.client.can_validate(fork) {
-            warn!(%fork, "no validation method for fork, dropping submission");
+            warn!(
+                id = %req.submission_id,
+                %block_hash,
+                %fork,
+                "no validation method for fork, dropping submission"
+            );
             let result = SimResult::Validate((
                 id,
                 Some(SimulationResultInner {
