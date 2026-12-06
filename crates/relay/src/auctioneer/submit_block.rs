@@ -7,8 +7,8 @@ use helix_common::{
     self, BuilderInfo, SubmissionTrace,
     bid_submission::OptimisticVersion,
     metrics::{
-        BID_ADJUSTMENT_LATENCY, HYDRATION_CACHE_HITS, SUB_STEP_HYDRATION, SUB_STEP_VALIDATED,
-        SUBMISSION_REJECTS,
+        BID_ADJUSTMENT_LATENCY, HYDRATION_BLOB_CACHE_HITS, HYDRATION_TX_CACHE_HITS,
+        SUB_STEP_HYDRATION, SUB_STEP_VALIDATED, SUBMISSION_REJECTS,
     },
     record_submission_step,
 };
@@ -454,12 +454,8 @@ impl<B: BidAdjustor> Context<B> {
                 );
                 record_submission_step(&SUB_STEP_HYDRATION, start.elapsed());
 
-                HYDRATION_CACHE_HITS
-                    .with_label_values(&["transaction"])
-                    .inc_by(hydrated.tx_cache_hits as u64);
-                HYDRATION_CACHE_HITS
-                    .with_label_values(&["blob"])
-                    .inc_by(hydrated.blob_cache_hits as u64);
+                HYDRATION_TX_CACHE_HITS.inc_by(hydrated.tx_cache_hits as u64);
+                HYDRATION_BLOB_CACHE_HITS.inc_by(hydrated.blob_cache_hits as u64);
 
                 hydrated.submission.validate_payload_ssz_lengths(max_blobs_per_block)?;
 

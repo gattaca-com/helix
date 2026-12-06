@@ -779,6 +779,12 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref HYDRATION_TX_CACHE_HITS: IntCounter =
+        HYDRATION_CACHE_HITS.with_label_values(&["transaction"]);
+
+    pub static ref HYDRATION_BLOB_CACHE_HITS: IntCounter =
+        HYDRATION_CACHE_HITS.with_label_values(&["blob"]);
+
     pub static ref STATE_TRANSITION_LATENCY: HistogramVec = register_histogram_vec_with_registry!(
         "state_transition_latency_us",
         "Latency of state transition in us",
