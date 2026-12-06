@@ -1,6 +1,7 @@
 use std::{
     fmt,
     io::Read,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -23,6 +24,7 @@ use http::{
     HeaderMap, HeaderValue, StatusCode,
     header::{ACCEPT, CONTENT_TYPE},
 };
+use prometheus::{Histogram, IntCounter};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
@@ -692,38 +694,35 @@ impl SubmissionDecoder {
     }
 
     fn record_metrics(&self) {
-        let compression_label = self.compression.as_str();
-        SUBMISSION_BY_COMPRESSION.with_label_values(&[compression_label]).inc();
+        let m = &*DECODE_METRICS;
+        let compressed = match self.compression {
+            Compression::None => None,
+            Compression::Gzip => Some(0),
+            Compression::Zstd => Some(1),
+        };
+        match compressed {
+            None => m.uncompressed.inc(),
+            Some(c) => {
+                m.by_compression[c].inc();
+                m.compressed_bytes[c].inc_by(self.bytes_before_decompress as u64);
+                m.decompressed_bytes[c].inc_by(self.bytes_after_decompress as u64);
+                m.decompression_latency[c].observe(self.decompress_latency.as_micros() as f64);
 
-        if self.compression != Compression::None {
-            SUBMISSION_COMPRESSED_BYTES
-                .with_label_values(&[compression_label])
-                .inc_by(self.bytes_before_decompress as u64);
-            SUBMISSION_DECOMPRESSED_BYTES
-                .with_label_values(&[compression_label])
-                .inc_by(self.bytes_after_decompress as u64);
-            DECOMPRESSION_LATENCY
-                .with_label_values(&[compression_label])
-                .observe(self.decompress_latency.as_micros() as f64);
-
-            if self.estimated_decompress > 0 {
-                let actual = self.bytes_after_decompress as f64;
-                let estimate = self.estimated_decompress as f64;
-                let error = (actual - estimate).abs() / actual.max(1.0);
-                BID_DECOMPRESS_SIZEHINT_REL_ERROR
-                    .with_label_values(&[compression_label])
-                    .observe(error)
+                if self.estimated_decompress > 0 {
+                    let actual = self.bytes_after_decompress as f64;
+                    let estimate = self.estimated_decompress as f64;
+                    let error = (actual - estimate).abs() / actual.max(1.0);
+                    m.sizehint_rel_error[c].observe(error)
+                }
             }
         }
 
-        let encoding_label = match self.encoding {
-            Encoding::Json => "json",
-            Encoding::Ssz => "ssz",
+        let e = match self.encoding {
+            Encoding::Json => 0,
+            Encoding::Ssz => 1,
         };
-        SUBMISSION_BY_ENCODING.with_label_values(&[encoding_label]).inc();
-        BID_DECODING_LATENCY
-            .with_label_values(&[encoding_label])
-            .observe(self.decode_latency.as_micros() as f64);
+        m.by_encoding[e].inc();
+        m.decoding_latency[e].observe(self.decode_latency.as_micros() as f64);
 
         trace!(
             size_compressed = self.bytes_before_decompress,
@@ -734,6 +733,36 @@ impl SubmissionDecoder {
         );
     }
 }
+
+/// Each label's handles, so a decode skips the vecs' label hash and lock. The
+/// compressed metrics are indexed gzip, zstd.
+struct DecodeMetrics {
+    uncompressed: IntCounter,
+    by_compression: [IntCounter; 2],
+    compressed_bytes: [IntCounter; 2],
+    decompressed_bytes: [IntCounter; 2],
+    decompression_latency: [Histogram; 2],
+    sizehint_rel_error: [Histogram; 2],
+    by_encoding: [IntCounter; 2],
+    decoding_latency: [Histogram; 2],
+}
+
+static DECODE_METRICS: LazyLock<DecodeMetrics> = LazyLock::new(|| {
+    const COMPRESSED: [&str; 2] = [Compression::Gzip.as_str(), Compression::Zstd.as_str()];
+    const ENCODING: [&str; 2] = ["json", "ssz"];
+    DecodeMetrics {
+        uncompressed: SUBMISSION_BY_COMPRESSION.with_label_values(&[Compression::None.as_str()]),
+        by_compression: COMPRESSED.map(|l| SUBMISSION_BY_COMPRESSION.with_label_values(&[l])),
+        compressed_bytes: COMPRESSED.map(|l| SUBMISSION_COMPRESSED_BYTES.with_label_values(&[l])),
+        decompressed_bytes: COMPRESSED
+            .map(|l| SUBMISSION_DECOMPRESSED_BYTES.with_label_values(&[l])),
+        decompression_latency: COMPRESSED.map(|l| DECOMPRESSION_LATENCY.with_label_values(&[l])),
+        sizehint_rel_error: COMPRESSED
+            .map(|l| BID_DECOMPRESS_SIZEHINT_REL_ERROR.with_label_values(&[l])),
+        by_encoding: ENCODING.map(|l| SUBMISSION_BY_ENCODING.with_label_values(&[l])),
+        decoding_latency: ENCODING.map(|l| BID_DECODING_LATENCY.with_label_values(&[l])),
+    }
+});
 
 /// Reads the bid slot of a JSON submission and stops there, so the payload
 /// and blobs after the bid trace are never scanned. Descends through
