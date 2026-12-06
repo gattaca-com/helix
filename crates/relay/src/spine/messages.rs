@@ -7,7 +7,7 @@ pub use helix_telemetry::{
     BidUpdate, DecodedSubmission, GetHeaderServed, GetHeaderTimedOut, GetPayloadAnswered,
     MergedBlockMsg, ProposerRegistered, ProposerRequest, ProposerRequestKind, RegistrationOutcome,
     RegistrationsAnswered, SimFinished, SimPreviousSlotDrops, SimStarted, SimTxIncluded, SimUpdate,
-    SlotMsg, TopBidUpdate,
+    SlotMsg, SubmissionHandled, SubmissionOutcome, TopBidUpdate,
 };
 use helix_types::BlsPublicKeyBytes;
 use http::StatusCode;

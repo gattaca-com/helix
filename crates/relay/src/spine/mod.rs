@@ -49,6 +49,10 @@ pub struct HelixSpine {
     #[queue(size(2usize.pow(16)))]
     pub bid_update: SpineQueue<messages::BidUpdate>,
 
+    /// Auctioneer → DataGatherer: one per submission the auctioneer handled.
+    #[queue(size(2usize.pow(16)))]
+    pub submission_handled: SpineQueue<messages::SubmissionHandled>,
+
     /// HousekeeperTile → all consumers.
     #[queue(size(2usize.pow(6)), gather)]
     pub housekeeper_slot: SpineQueue<messages::SlotMsg>,
