@@ -30,8 +30,8 @@ use helix_relay::{
     FutureBidSubmissionResult, GloasBuilderIdentity, GossipToken, GossipedMessage,
     GrpcGossiperClientManager, HelixSpine, HelixSpineConfig, HousekeeperTile, Lane,
     NewTcpBidSubmission, ProposerApi, ProposerApiTile, RegWorkerHandle, RegistrationTile,
-    RelayConfigExt, RelayNetworkManager, Simulators, SlotUpdate, SubmissionDataWithSpan,
-    TopBidTile, UdpTopBidTile, spawn_tokio_monitoring, spine_epoch_path, start_admin_service,
+    RelayConfigExt, RelayNetworkManager, Simulators, SlotUpdate, SubmissionData, TopBidTile,
+    UdpTopBidTile, spawn_tokio_monitoring, spine_epoch_path, start_admin_service,
     start_api_service, start_db_service,
 };
 use helix_types::BlsKeypair;
@@ -239,9 +239,8 @@ async fn run(
         let future_results = Arc::new(SharedVector::<FutureBidSubmissionResult>::with_capacity(
             MAX_SUBMISSIONS_PER_SLOT,
         ));
-        let decoded = Arc::new(SharedVector::<SubmissionDataWithSpan>::with_capacity(
-            MAX_SUBMISSIONS_PER_SLOT,
-        ));
+        let decoded =
+            Arc::new(SharedVector::<SubmissionData>::with_capacity(MAX_SUBMISSIONS_PER_SLOT));
 
         let bid_producer =
             spine.spine.standalone_dcache_producer_for(TileName::from_str_truncate("Api"));

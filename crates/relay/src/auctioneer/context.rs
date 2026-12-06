@@ -36,7 +36,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    SubmissionDataWithSpan,
+    SubmissionData,
     api::{FutureBidSubmissionResult, builder::error::BuilderApiError},
     auctioneer::{
         AuctioneerHandle, BlockMergeResponse, GloasBuilderIdentity,
@@ -129,7 +129,7 @@ pub struct Context<B: BidAdjustor> {
     pub slot_context: SlotContext,
     pub bid_adjustor: B,
     pub completed_dry_run: bool,
-    pub decoded: Arc<SharedVector<SubmissionDataWithSpan>>,
+    pub decoded: Arc<SharedVector<SubmissionData>>,
     pub future_results: Arc<SharedVector<FutureBidSubmissionResult>>,
     pub auctioneer_handle: AuctioneerHandle,
     pub sims: Simulators,
@@ -169,7 +169,7 @@ impl<B: BidAdjustor> Context<B> {
         bid_sorter: BidSorter,
         cache: LocalCache,
         bid_adjustor: B,
-        decoded: Arc<SharedVector<SubmissionDataWithSpan>>,
+        decoded: Arc<SharedVector<SubmissionData>>,
         future_results: Arc<SharedVector<FutureBidSubmissionResult>>,
         auctioneer_handle: AuctioneerHandle,
         alert_manager: Arc<AlertManager>,

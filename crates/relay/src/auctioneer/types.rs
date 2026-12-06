@@ -31,7 +31,6 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::{
-    SubmissionDataWithSpan,
     api::{
         HEADER_API_KEY, HEADER_API_TOKEN, HEADER_HYDRATE, HEADER_IS_MERGEABLE, HEADER_MERGE_TYPE,
         HEADER_PESSIMISTIC, HEADER_SEQUENCE, HEADER_WITH_ADJUSTMENTS, proposer::ProposerApiError,
@@ -579,7 +578,7 @@ pub enum Event {
         il: Option<InclusionListWithMetadata>,
     },
     Submission {
-        submission_data: Arc<SubmissionDataWithSpan>,
+        submission_data: Arc<SubmissionData>,
     },
     /// Assume already some validation (so we don't have to wait here)
     /// timing games already done

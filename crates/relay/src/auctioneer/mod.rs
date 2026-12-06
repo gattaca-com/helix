@@ -51,7 +51,7 @@ pub use types::{
 };
 
 use crate::{
-    HelixSpine, SubmissionDataWithSpan,
+    HelixSpine,
     api::{FutureBidSubmissionResult, builder::error::BuilderApiError, proposer::ProposerApiError},
     auctioneer::{context::merged_validation_request, types::PendingPayload},
     housekeeper::SlotUpdate,
@@ -92,7 +92,7 @@ impl<B: BidAdjustor> Auctioneer<B> {
         event_rx: crossbeam_channel::Receiver<Event>,
         id: usize,
         future_results: Arc<SharedVector<FutureBidSubmissionResult>>,
-        decoded: Arc<SharedVector<SubmissionDataWithSpan>>,
+        decoded: Arc<SharedVector<SubmissionData>>,
         auctioneer_handle: AuctioneerHandle,
         sims: Simulators,
         block_merging_enabled: Arc<AtomicBool>,
@@ -431,14 +431,12 @@ impl State {
             (State::Sorting(slot_data), Event::Submission { submission_data }) => {
                 let loop_ns = utcnow_ns();
 
-                let _guard = submission_data.span.enter();
                 trace!("received in auctioneer");
 
-                ctx.handle_submission(&submission_data.submission_data, slot_data, producers);
+                ctx.handle_submission(&submission_data, slot_data, producers);
 
                 trace!("finished processing");
-                drop(_guard);
-                let trace = &submission_data.submission_data.trace;
+                let trace = &submission_data.trace;
                 record_submission_step_ns(&SUB_STEP_RECV_LOOP, trace.receive_ns.0, loop_ns);
                 record_submission_step_ns(&SUB_STEP_DECODED_LOOP, trace.decoded_ns.0, loop_ns);
 
@@ -580,10 +578,10 @@ impl State {
                 send_submission_result(
                     producers,
                     &ctx.future_results,
-                    submission_data.submission_data.submission_id,
-                    submission_data.submission_data.submission_ref,
+                    submission_data.submission_id,
+                    submission_data.submission_ref,
                     Err(BuilderApiError::DeliveringPayload {
-                        bid_slot: submission_data.submission_data.bid_slot(),
+                        bid_slot: submission_data.bid_slot(),
                         delivering: slot_data.bid_slot.as_u64(),
                     }),
                 );
@@ -635,25 +633,25 @@ impl State {
 
             // submission unregistered
             (State::Slot { bid_slot, .. }, Event::Submission { submission_data, .. }) => {
-                if submission_data.submission_data.bid_slot() == bid_slot.as_u64() {
+                if submission_data.bid_slot() == bid_slot.as_u64() {
                     // either not registered or waiting for full data from housekepper
                     send_submission_result(
                         producers,
                         &ctx.future_results,
-                        submission_data.submission_data.submission_id,
-                        submission_data.submission_data.submission_ref,
+                        submission_data.submission_id,
+                        submission_data.submission_ref,
                         Err(BuilderApiError::ProposerDutyNotFound),
                     );
                 } else {
                     send_submission_result(
                         producers,
                         &ctx.future_results,
-                        submission_data.submission_data.submission_id,
-                        submission_data.submission_data.submission_ref,
+                        submission_data.submission_id,
+                        submission_data.submission_ref,
                         Err(BuilderApiError::BidValidation(
                             helix_types::BlockValidationError::SubmissionForWrongSlot {
                                 expected: *bid_slot,
-                                got: submission_data.submission_data.bid_slot().into(),
+                                got: submission_data.bid_slot().into(),
                             },
                         )),
                     );

@@ -34,7 +34,6 @@ use crate::{
     auctioneer::{
         InternalBidSubmissionHeader, SubmissionData, SubmissionRef, send_submission_result,
     },
-    bid_decoder::SubmissionDataWithSpan,
     housekeeper::SlotUpdate,
     spine::{
         HelixSpineProducers,
@@ -54,7 +53,7 @@ pub struct DecoderTile {
     chain_info: ChainInfo,
     cache: LocalCache,
     config: RelayConfig,
-    decoded: Arc<SharedVector<SubmissionDataWithSpan>>,
+    decoded: Arc<SharedVector<SubmissionData>>,
     future_results: Arc<SharedVector<FutureBidSubmissionResult>>,
     buffer: RefCell<Vec<u8>>,
     core: usize,
@@ -195,7 +194,7 @@ impl DecoderTile {
         chain_info: ChainInfo,
         config: RelayConfig,
         future_results: Arc<SharedVector<FutureBidSubmissionResult>>,
-        decoded: Arc<SharedVector<SubmissionDataWithSpan>>,
+        decoded: Arc<SharedVector<SubmissionData>>,
         slot_events: Arc<SharedVector<SlotUpdate>>,
         core: usize,
         lane: Lane,
@@ -246,7 +245,7 @@ impl DecoderTile {
 
     fn record_decode_result(
         &self,
-        result: &Result<(SubmissionData, tracing::Span), BuilderApiError>,
+        result: &Result<SubmissionData, BuilderApiError>,
         expected_pubkey: Option<&BlsPublicKeyBytes>,
     ) {
         let mut stats = self.stats.borrow_mut();
@@ -279,7 +278,7 @@ impl DecoderTile {
         expected_pubkey: Option<&BlsPublicKeyBytes>,
         bid_slot: u64,
         decode_start_ns: u64,
-    ) -> Result<(SubmissionData, tracing::Span), BuilderApiError> {
+    ) -> Result<SubmissionData, BuilderApiError> {
         record_submission_step_ns(&SUB_STEP_RECV_WORKER, trace.receive_ns.0, decode_start_ns);
         trace!("received by worker");
         let (
@@ -337,7 +336,7 @@ impl DecoderTile {
             is_pessimistic: header.flags.pessimistic(),
         };
 
-        Ok((submission_data, tracing::Span::none()))
+        Ok(submission_data)
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -454,16 +453,16 @@ impl DecoderTile {
     }
 
     fn handle_result(
-        decoded: &SharedVector<SubmissionDataWithSpan>,
+        decoded: &SharedVector<SubmissionData>,
         future_results: &Arc<SharedVector<FutureBidSubmissionResult>>,
-        result: Result<(SubmissionData, tracing::Span), BuilderApiError>,
+        result: Result<SubmissionData, BuilderApiError>,
         cost: DecodeCost,
         submission_id: Uuid,
         submission_ref: SubmissionRef,
         producers: &mut HelixSpineProducers,
     ) {
         match result {
-            Ok((submission, span)) => {
+            Ok(submission) => {
                 let decoded_msg = DecodedSubmission {
                     decoded_submission_id: 0,
                     submission_id: submission.submission_id,
@@ -477,8 +476,7 @@ impl DecoderTile {
                     payload_bytes: cost.payload_bytes,
                     ..Default::default()
                 };
-                let decoded_submission_id =
-                    decoded.push(SubmissionDataWithSpan { submission_data: submission, span });
+                let decoded_submission_id = decoded.push(submission);
                 let decode_ns = utcnow_ns().saturating_sub(cost.start_ns) as u32;
                 producers.produce(DecodedSubmission {
                     decoded_submission_id,

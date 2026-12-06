@@ -40,7 +40,7 @@ use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
 use crate::{
-    HelixSpine, SubmissionDataWithSpan,
+    HelixSpine, SubmissionData,
     block_merging::{
         append_frame, appended_tx_hashes, merged_block_to_response, observe_pipe, order_ref_hash,
         order_to_ref, submission_blob_sidecars,
@@ -182,7 +182,7 @@ pub struct BlockMergingTile {
     ping: Repeater,
     ping_nonce: u64,
 
-    decoded: Arc<SharedVector<SubmissionDataWithSpan>>,
+    decoded: Arc<SharedVector<SubmissionData>>,
     slot_events: Arc<SharedVector<SlotUpdate>>,
     merged_blocks: Arc<SharedVector<BlockMergeResponse>>,
     block_merging_enabled: Arc<AtomicBool>,
@@ -386,7 +386,7 @@ impl BlockMergingTile {
     pub fn new(
         config: BlockMergingTcpConfig,
         relay_id: String,
-        decoded: Arc<SharedVector<SubmissionDataWithSpan>>,
+        decoded: Arc<SharedVector<SubmissionData>>,
         slot_events: Arc<SharedVector<SlotUpdate>>,
         merged_blocks: Arc<SharedVector<BlockMergeResponse>>,
         chain_info: ChainInfo,
@@ -836,7 +836,7 @@ impl BlockMergingTile {
             self.stats.replayed += 1;
         }
         let Some(data) = self.decoded.get(decoded_submission_id) else { return };
-        let sub = &data.submission_data;
+        let sub = &*data;
         let read_ns = sub.trace.read_body_ns.0.max(sub.trace.receive_ns.0);
         let decoded_ns = sub.trace.decoded_ns.0;
 
@@ -1156,11 +1156,7 @@ mod tests {
 
     /// A decoded submission carrying merging data for `bid_slot`/`block_hash`, with no merge
     /// orders — the per-slot order-budget/unbundling logic isn't under test here.
-    fn test_submission(
-        bid_slot: u64,
-        block_hash: B256,
-        allow_appending: bool,
-    ) -> SubmissionDataWithSpan {
+    fn test_submission(bid_slot: u64, block_hash: B256, allow_appending: bool) -> SubmissionData {
         let mut signed = SignedBidSubmissionFulu::test_random();
         signed.message.slot = bid_slot;
         signed.message.block_hash = block_hash;
@@ -1169,7 +1165,7 @@ mod tests {
         // `fulu_bid_submission*` tests in helix-types) and panics on use;
         // this submission carries no blobs so it isn't touched.
         signed.blobs_bundle = Arc::new(Default::default());
-        let submission_data = SubmissionData {
+        SubmissionData {
             submission_id: Uuid::nil(),
             submission_ref: SubmissionRef::default(),
             submission: Submission::Full(SignedBidSubmission::Fulu(signed)),
@@ -1196,8 +1192,7 @@ mod tests {
                 fork_name: ForkName::Deneb,
             },
             is_pessimistic: false,
-        };
-        SubmissionDataWithSpan { submission_data, span: tracing::Span::none() }
+        }
     }
 
     #[test]
@@ -1361,7 +1356,7 @@ mod tests {
         tile.on_reject(Token(0), reject(bid_slot, RejectCode::StaleSlot));
 
         let mut data = test_submission(bid_slot, B256::repeat_byte(8), true);
-        data.submission_data.submission = Submission::Dehydrated(dehydrated);
+        data.submission = Submission::Dehydrated(dehydrated);
         let decoded_submission_id = tile.decoded.push(data);
         tile.forward_decoded(decoded_submission_id, None);
 
