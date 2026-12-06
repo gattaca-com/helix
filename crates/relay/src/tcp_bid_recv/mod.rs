@@ -302,7 +302,6 @@ impl Tile<HelixSpine> for BidSubmissionTcpListener {
             let (id, token, seq_num) = (r.submission_id, r.sub_ref.id, r.sub_ref.seq_num);
             let response =
                 response_from_submission_result(seq_num, id, r.tcp_status, r.error_msg.as_str());
-            tracing::debug!("submission result: {}", response);
             self.stats.results_sent += 1;
             self.send_buf.clear();
             response.ssz_append(&mut self.send_buf);

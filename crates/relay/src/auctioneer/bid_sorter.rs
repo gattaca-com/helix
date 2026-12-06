@@ -19,7 +19,7 @@ use helix_common::{
 };
 use helix_types::{BlsPublicKeyBytes, SignedBidSubmission, SubmissionVersion};
 use rustc_hash::{FxHashMap, FxHashSet};
-use tracing::{info, trace};
+use tracing::info;
 
 use crate::{auctioneer::SubmissionData, spine::HelixSpineProducers};
 
@@ -151,7 +151,6 @@ impl ForkState {
 
         producers.produce(top_bid_update);
 
-        trace!(?bid.builder_pubkey, value =? bid.value, "updating best bid");
         self.curr_bid = Some(bid);
 
         if let Some(trace) = trace {
@@ -219,7 +218,6 @@ impl BidSorter {
         is_optimistic: bool,
         producers: &mut HelixSpineProducers,
     ) -> bool {
-        trace!(is_optimistic, "sorting submission");
         assert_eq!(bid.slot, self.curr_bid_slot);
 
         let start = Instant::now();
@@ -265,7 +263,6 @@ impl BidSorter {
             Entry::Occupied(mut entry) => {
                 let entry = entry.get_mut();
                 if entry.version >= new_bid.version {
-                    trace!("bid is stale, ignore");
                     self.local_telemetry.stale_subs += 1;
                     return false;
                 } else {
@@ -287,7 +284,6 @@ impl BidSorter {
                     true
                 } else if new_bid.builder_pubkey == curr_bid.builder_pubkey {
                     // this was a cancel, need to check all other bids
-                    trace!("cancel submission, traversing");
                     state.traverse_update_top_bid(Some(trace), is_optimistic, producers);
 
                     state.curr_bid.is_some_and(|b| b.block_hash == new_bid.block_hash)

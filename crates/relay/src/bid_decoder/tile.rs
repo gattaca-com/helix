@@ -25,7 +25,7 @@ use helix_types::{
     SignedBidSubmission, Slot, Submission, SubmissionVersion,
 };
 use rustc_hash::FxHashMap;
-use tracing::{info, trace, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -280,7 +280,6 @@ impl DecoderTile {
         decode_start_ns: u64,
     ) -> Result<SubmissionData, BuilderApiError> {
         record_submission_step_ns(&SUB_STEP_RECV_WORKER, trace.receive_ns.0, decode_start_ns);
-        trace!("received by worker");
         let (
             submission,
             withdrawals_root,
@@ -299,8 +298,6 @@ impl DecoderTile {
             &mut trace,
             bid_slot,
         )?;
-
-        trace!("sending to auctioneer");
 
         let merge_data_denied =
             config.block_merging_config.is_merge_data_denied(submission.builder_pubkey());
@@ -433,15 +430,6 @@ impl DecoderTile {
 
         let withdrawals_root = submission.withdrawal_root();
 
-        trace!(
-            ?sequence_number,
-            is_dehydrated,
-            skip_sigverify,
-            with_mergeable_data,
-            with_adjustments,
-            "processed payload"
-        );
-
         Ok((
             submission,
             withdrawals_root,
@@ -504,10 +492,8 @@ fn verify_and_validate(
     chain_info: &ChainInfo,
 ) -> Result<(), BuilderApiError> {
     if !skip_sigverify {
-        trace!("verifying signature");
         let start_sig = Nanos::now();
         submission.verify_signature(chain_info.builder_domain)?;
-        trace!("signature ok");
         record_submission_step(&SUB_STEP_SIGNATURE, start_sig.elapsed());
     }
     submission.validate_lengths(chain_info.max_blobs_per_block())?;

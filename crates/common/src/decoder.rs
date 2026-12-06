@@ -32,7 +32,7 @@ use serde::{
 use ssz::Decode;
 use ssz_derive::{Decode, Encode};
 use strum::{AsRefStr, EnumString};
-use tracing::{error, trace};
+use tracing::error;
 use type_hash_derive::TypeHash;
 use zstd::{
     bulk::Decompressor as BulkZstdDecompressor,
@@ -723,14 +723,6 @@ impl SubmissionDecoder {
         };
         m.by_encoding[e].inc();
         m.decoding_latency[e].observe(self.decode_latency.as_micros() as f64);
-
-        trace!(
-            size_compressed = self.bytes_before_decompress,
-            size_uncompressed = self.bytes_after_decompress,
-            compression =? self.compression,
-            decode_latency =? self.decode_latency,
-            "decoded payload"
-        );
     }
 }
 
