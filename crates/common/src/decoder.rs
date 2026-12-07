@@ -9,7 +9,6 @@ use axum::response::{IntoResponse, Response};
 use flate2::read::GzDecoder;
 use flux_profiler::timed;
 use flux_versioned_types::ByteStable;
-use helix_telemetry::{PayloadCompression, PayloadEncoding};
 use helix_types::{
     BidAdjustmentData, BlockMergingData, BlockMergingDataV2, BlsPublicKeyBytes, Compression,
     DehydratedBidSubmission, DehydratedBidSubmissionFulu, DehydratedBidSubmissionFuluV1,
@@ -200,23 +199,6 @@ pub struct SubmissionDecoderParams {
     pub with_adjustments: bool,
     pub mark_all_txs_mergeable: bool,
     pub fork_name: ForkName,
-}
-
-impl SubmissionDecoderParams {
-    pub fn payload_compression(&self) -> PayloadCompression {
-        match self.compression {
-            Compression::None => PayloadCompression::None,
-            Compression::Gzip => PayloadCompression::Gzip,
-            Compression::Zstd => PayloadCompression::Zstd,
-        }
-    }
-
-    pub fn payload_encoding(&self) -> PayloadEncoding {
-        match self.encoding {
-            Encoding::Json => PayloadEncoding::Json,
-            Encoding::Ssz => PayloadEncoding::Ssz,
-        }
-    }
 }
 
 impl SubmissionDecoderParams {
@@ -729,63 +711,79 @@ impl SubmissionDecoder {
     fn record_metrics(&self) {
         let m = &*DECODE_METRICS;
         let compressed = match self.compression {
-            Compression::None => None,
-            Compression::Gzip => Some(0),
-            Compression::Zstd => Some(1),
+            Compression::None => {
+                m.uncompressed.inc();
+                None
+            }
+            Compression::Gzip => Some(&m.gzip),
+            Compression::Zstd => Some(&m.zstd),
         };
-        match compressed {
-            None => m.uncompressed.inc(),
-            Some(c) => {
-                m.by_compression[c].inc();
-                m.compressed_bytes[c].inc_by(self.bytes_before_decompress as u64);
-                m.decompressed_bytes[c].inc_by(self.bytes_after_decompress as u64);
-                m.decompression_latency[c].observe(self.decompress_latency.as_micros() as f64);
+        if let Some(c) = compressed {
+            c.count.inc();
+            c.compressed_bytes.inc_by(self.bytes_before_decompress as u64);
+            c.decompressed_bytes.inc_by(self.bytes_after_decompress as u64);
+            c.latency.observe(self.decompress_latency.as_micros() as f64);
 
-                if self.estimated_decompress > 0 {
-                    let actual = self.bytes_after_decompress as f64;
-                    let estimate = self.estimated_decompress as f64;
-                    let error = (actual - estimate).abs() / actual.max(1.0);
-                    m.sizehint_rel_error[c].observe(error)
-                }
+            if self.estimated_decompress > 0 {
+                let actual = self.bytes_after_decompress as f64;
+                let estimate = self.estimated_decompress as f64;
+                let error = (actual - estimate).abs() / actual.max(1.0);
+                c.sizehint_rel_error.observe(error)
             }
         }
 
         let e = match self.encoding {
-            Encoding::Json => 0,
-            Encoding::Ssz => 1,
+            Encoding::Json => &m.json,
+            Encoding::Ssz => &m.ssz,
         };
-        m.by_encoding[e].inc();
-        m.decoding_latency[e].observe(self.decode_latency.as_micros() as f64);
+        e.count.inc();
+        e.latency.observe(self.decode_latency.as_micros() as f64);
     }
 }
 
-/// Each label's handles, so a decode skips the vecs' label hash and lock. The
-/// compressed metrics are indexed gzip, zstd.
+/// Each label's handles, so a decode skips the vecs' label hash and lock.
 struct DecodeMetrics {
     uncompressed: IntCounter,
-    by_compression: [IntCounter; 2],
-    compressed_bytes: [IntCounter; 2],
-    decompressed_bytes: [IntCounter; 2],
-    decompression_latency: [Histogram; 2],
-    sizehint_rel_error: [Histogram; 2],
-    by_encoding: [IntCounter; 2],
-    decoding_latency: [Histogram; 2],
+    gzip: CompressionMetrics,
+    zstd: CompressionMetrics,
+    json: EncodingMetrics,
+    ssz: EncodingMetrics,
+}
+
+struct CompressionMetrics {
+    count: IntCounter,
+    compressed_bytes: IntCounter,
+    decompressed_bytes: IntCounter,
+    latency: Histogram,
+    sizehint_rel_error: Histogram,
+}
+
+struct EncodingMetrics {
+    count: IntCounter,
+    latency: Histogram,
 }
 
 static DECODE_METRICS: LazyLock<DecodeMetrics> = LazyLock::new(|| {
-    const COMPRESSED: [&str; 2] = [Compression::Gzip.as_str(), Compression::Zstd.as_str()];
-    const ENCODING: [&str; 2] = ["json", "ssz"];
+    let [gzip, zstd] = [Compression::Gzip, Compression::Zstd].map(|c| {
+        let l = [c.as_str()];
+        CompressionMetrics {
+            count: SUBMISSION_BY_COMPRESSION.with_label_values(&l),
+            compressed_bytes: SUBMISSION_COMPRESSED_BYTES.with_label_values(&l),
+            decompressed_bytes: SUBMISSION_DECOMPRESSED_BYTES.with_label_values(&l),
+            latency: DECOMPRESSION_LATENCY.with_label_values(&l),
+            sizehint_rel_error: BID_DECOMPRESS_SIZEHINT_REL_ERROR.with_label_values(&l),
+        }
+    });
+    let [json, ssz] = ["json", "ssz"].map(|l| EncodingMetrics {
+        count: SUBMISSION_BY_ENCODING.with_label_values(&[l]),
+        latency: BID_DECODING_LATENCY.with_label_values(&[l]),
+    });
     DecodeMetrics {
         uncompressed: SUBMISSION_BY_COMPRESSION.with_label_values(&[Compression::None.as_str()]),
-        by_compression: COMPRESSED.map(|l| SUBMISSION_BY_COMPRESSION.with_label_values(&[l])),
-        compressed_bytes: COMPRESSED.map(|l| SUBMISSION_COMPRESSED_BYTES.with_label_values(&[l])),
-        decompressed_bytes: COMPRESSED
-            .map(|l| SUBMISSION_DECOMPRESSED_BYTES.with_label_values(&[l])),
-        decompression_latency: COMPRESSED.map(|l| DECOMPRESSION_LATENCY.with_label_values(&[l])),
-        sizehint_rel_error: COMPRESSED
-            .map(|l| BID_DECOMPRESS_SIZEHINT_REL_ERROR.with_label_values(&[l])),
-        by_encoding: ENCODING.map(|l| SUBMISSION_BY_ENCODING.with_label_values(&[l])),
-        decoding_latency: ENCODING.map(|l| BID_DECODING_LATENCY.with_label_values(&[l])),
+        gzip,
+        zstd,
+        json,
+        ssz,
     }
 });
 

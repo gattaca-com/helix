@@ -151,7 +151,7 @@ pub struct Context<B: BidAdjustor> {
     pub seen_blocks: SeenBlocks,
     /// Filled per submission; kept so a known builder's strings are not
     /// reallocated for every bid.
-    builder_info_buf: BuilderInfo,
+    pub builder_info_buf: BuilderInfo,
 }
 
 const EXPECTED_PAYLOADS_PER_SLOT: usize = 5000;
@@ -247,20 +247,6 @@ impl<B: BidAdjustor> Context<B> {
             seen_blocks: SeenBlocks::default(),
             builder_info_buf: BuilderInfo::default(),
         }
-    }
-
-    /// The builder's info, or the unknown builder's, in the reused buffer; hand it back
-    /// with [`Self::return_builder_info`].
-    pub fn take_builder_info(&mut self, builder: &BlsPublicKeyBytes) -> BuilderInfo {
-        let mut info = std::mem::take(&mut self.builder_info_buf);
-        if !self.cache.get_builder_info_into(builder, &mut info) {
-            info.clone_from(&self.unknown_builder_info);
-        }
-        info
-    }
-
-    pub fn return_builder_info(&mut self, info: BuilderInfo) {
-        self.builder_info_buf = info;
     }
 
     /// 1. Check whether we should demote the builder, this is processed even if the result comes

@@ -7,12 +7,12 @@ use flux::{
     timing::{InternalMessage, Nanos},
 };
 use flux_profiler::timed;
-use flux_utils::SharedVector;
+use flux_utils::{ArrayStr, SharedVector};
 use helix_common::{
     RelayConfig, SubmissionTrace,
     api::builder_api::MAX_PAYLOAD_LENGTH,
     chain_info::ChainInfo,
-    decoder::{SubmissionDecoder, SubmissionDecoderParams},
+    decoder::{Encoding, SubmissionDecoder, SubmissionDecoderParams},
     local_cache::LocalCache,
     metrics::{
         SUB_STEP_RECV_DECODED, SUB_STEP_RECV_WORKER, SUB_STEP_SIGNATURE, SUBMISSION_REJECTS,
@@ -21,8 +21,8 @@ use helix_common::{
     utils::utcnow_ns,
 };
 use helix_types::{
-    BidAdjustmentData, BlockMergingDataV2, BlockValidationError, BlsPublicKeyBytes, MergeType,
-    SignedBidSubmission, Slot, Submission, SubmissionVersion,
+    BidAdjustmentData, BlockMergingDataV2, BlockValidationError, BlsPublicKeyBytes, Compression,
+    MergeType, SignedBidSubmission, Slot, Submission, SubmissionVersion,
 };
 use rustc_hash::FxHashMap;
 use tracing::{info, warn};
@@ -38,8 +38,8 @@ use crate::{
     spine::{
         HelixSpineProducers,
         messages::{
-            DecodedSubmission, NewBidSubmission, NewTcpBidSubmission, RejectStage, SlotMsg,
-            SubmissionRejected,
+            DecodedSubmission, NewBidSubmission, NewTcpBidSubmission, PayloadCompression,
+            PayloadEncoding, RejectStage, SlotMsg, SubmissionRejected,
         },
     },
 };
@@ -86,9 +86,9 @@ struct DecodeCost {
     start_ns: u64,
     payload_bytes: u32,
     decompressed_bytes: u32,
-    decompress_ns: u32,
+    decompress_ns: Nanos,
     size_hint_bytes: u32,
-    sigverify_ns: u32,
+    sigverify_ns: Nanos,
 }
 
 impl Borrow<NewBidSubmission> for NewTcpBidSubmission {
@@ -277,12 +277,13 @@ impl DecoderTile {
                         e.category(),
                     ])
                     .inc();
-                producers.produce(SubmissionRejected::new(
+                producers.produce(SubmissionRejected {
                     submission_id,
-                    expected_pubkey.copied().unwrap_or_default(),
-                    RejectStage::Decode,
-                    e.category(),
-                ));
+                    builder_pubkey: expected_pubkey.copied().unwrap_or_default(),
+                    reason: ArrayStr::from_str_truncate(e.category()),
+                    stage: RejectStage::Decode,
+                    ..Default::default()
+                });
             }
         }
     }
@@ -426,7 +427,7 @@ impl DecoderTile {
 
         let decoded = decoder.decode_at(payload, buffer, chain_info);
         cost.decompressed_bytes = decoder.bytes_after_decompress() as u32;
-        cost.decompress_ns = decoder.decompress_latency().as_nanos() as u32;
+        cost.decompress_ns = Nanos(decoder.decompress_latency().as_nanos() as u64);
         cost.size_hint_bytes = decoder.estimated_decompress() as u32;
         let (submission, merging_data, bid_adjustment_data) = decoded?;
         decoder_params.fork_name = decoder.fork_name();
@@ -496,8 +497,15 @@ impl DecoderTile {
                     decompress_ns: cost.decompress_ns,
                     size_hint_bytes: cost.size_hint_bytes,
                     sigverify_ns: cost.sigverify_ns,
-                    compression: submission.decoder_params.payload_compression(),
-                    encoding: submission.decoder_params.payload_encoding(),
+                    compression: match submission.decoder_params.compression {
+                        Compression::None => PayloadCompression::None,
+                        Compression::Gzip => PayloadCompression::Gzip,
+                        Compression::Zstd => PayloadCompression::Zstd,
+                    },
+                    encoding: match submission.decoder_params.encoding {
+                        Encoding::Json => PayloadEncoding::Json,
+                        Encoding::Ssz => PayloadEncoding::Ssz,
+                    },
                     ..Default::default()
                 };
                 let decoded_submission_id = decoded.push(submission);
@@ -527,14 +535,14 @@ fn verify_and_validate(
     submission: &SignedBidSubmission,
     skip_sigverify: bool,
     chain_info: &ChainInfo,
-) -> Result<u32, BuilderApiError> {
-    let mut sigverify_ns = 0;
+) -> Result<Nanos, BuilderApiError> {
+    let mut sigverify_ns = Nanos(0);
     if !skip_sigverify {
         let start_sig = Nanos::now();
         submission.verify_signature(chain_info.builder_domain)?;
         let elapsed = start_sig.elapsed();
         record_submission_step(&SUB_STEP_SIGNATURE, elapsed);
-        sigverify_ns = elapsed.0 as u32;
+        sigverify_ns = elapsed;
     }
     submission.validate_lengths(chain_info.max_blobs_per_block())?;
     Ok(sigverify_ns)

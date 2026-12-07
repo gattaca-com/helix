@@ -5,10 +5,10 @@ use helix_common::{SubmissionTraceV1, SubmissionTraceV2};
 use helix_tcp_types::Status;
 pub use helix_telemetry::{
     BidUpdate, DecodedSubmission, GetHeaderServed, GetHeaderTimedOut, GetPayloadAnswered,
-    MergedBlockMsg, ProposerRegistered, ProposerRequest, ProposerRequestKind, RegistrationOutcome,
-    RegistrationsAnswered, RejectStage, SimFinished, SimPreviousSlotDrops, SimStarted,
-    SimTxIncluded, SimUpdate, SlotMsg, SubmissionHandled, SubmissionOutcome, SubmissionRejected,
-    TopBidUpdate,
+    MergedBlockMsg, PayloadCompression, PayloadEncoding, ProposerRegistered, ProposerRequest,
+    ProposerRequestKind, RegistrationOutcome, RegistrationsAnswered, RejectStage, SimFinished,
+    SimPreviousSlotDrops, SimStarted, SimTxIncluded, SimUpdate, SlotMsg, SubmissionHandled,
+    SubmissionOutcome, SubmissionRejected, TopBidUpdate,
 };
 use helix_types::BlsPublicKeyBytes;
 use http::StatusCode;

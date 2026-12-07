@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 use alloy_primitives::{B256, U256};
 use flux::{spine::SpineProducers, timing::Nanos};
 use flux_profiler::timed;
+use flux_utils::ArrayStr;
 use helix_common::{
     self, BuilderInfo, SubmissionTrace,
     bid_submission::OptimisticVersion,
@@ -48,7 +49,15 @@ impl<B: BidAdjustor> Context<B> {
             loop_ns,
             ..Default::default()
         };
-        let builder_info = self.take_builder_info(submission_data.submission.builder_pubkey());
+        // Taken out of `self` because handling borrows `self` mutably; put back on every
+        // exit, which is why handling is a separate function with early returns.
+        let mut builder_info = std::mem::take(&mut self.builder_info_buf);
+        if !self
+            .cache
+            .get_builder_info_into(submission_data.submission.builder_pubkey(), &mut builder_info)
+        {
+            builder_info.clone_from(&self.unknown_builder_info);
+        }
         self.handle_submission_inner(
             submission_data,
             &builder_info,
@@ -56,7 +65,7 @@ impl<B: BidAdjustor> Context<B> {
             &mut handled,
             producers,
         );
-        self.return_builder_info(builder_info);
+        self.builder_info_buf = builder_info;
         handled.finished_ns = Nanos::now();
         producers.produce(handled);
     }
@@ -85,12 +94,13 @@ impl<B: BidAdjustor> Context<B> {
                             (&e).into(),
                         ])
                         .inc();
-                    producers.produce(SubmissionRejected::new(
+                    producers.produce(SubmissionRejected {
                         submission_id,
-                        *submission_data.submission.builder_pubkey(),
-                        RejectStage::Validation,
-                        (&e).into(),
-                    ));
+                        builder_pubkey: *submission_data.submission.builder_pubkey(),
+                        reason: ArrayStr::from_str_truncate((&e).into()),
+                        stage: RejectStage::Validation,
+                        ..Default::default()
+                    });
                     // The auctioneer's hydration cache must still learn this submission's
                     // txs, blobs and withdrawals, otherwise subsequent submissions
                     // referencing them fail.
@@ -185,12 +195,13 @@ impl<B: BidAdjustor> Context<B> {
                             e.category(),
                         ])
                         .inc();
-                    producers.produce(SubmissionRejected::new(
+                    producers.produce(SubmissionRejected {
                         submission_id,
-                        *submission_data.submission.builder_pubkey(),
-                        RejectStage::Hydration,
-                        e.category(),
-                    ));
+                        builder_pubkey: *submission_data.submission.builder_pubkey(),
+                        reason: ArrayStr::from_str_truncate(e.category()),
+                        stage: RejectStage::Hydration,
+                        ..Default::default()
+                    });
                     send_submission_result(
                         producers,
                         &self.future_results,

@@ -57,7 +57,10 @@ use crate::{
     simulator::{SimDone, SimResult, Simulators, sim_finish_events},
     spine::{
         HelixSpineProducers,
-        messages::{DecodedSubmission, MergedBlockMsg, SimUpdate, SlotMsg},
+        messages::{
+            DecodedSubmission, MergedBlockMsg, SimUpdate, SlotMsg, SubmissionHandled,
+            SubmissionOutcome,
+        },
     },
 };
 pub use crate::{
@@ -286,7 +289,14 @@ impl State {
         let step_dur = start.elapsed();
         tel.loop_worked += step_dur;
 
-        let (count, latency) = tel.transition_metrics(start_state, event_tag, end_state);
+        let (count, latency) =
+            tel.transitions.entry((start_state, event_tag, end_state)).or_insert_with(|| {
+                let name = format!("{start_state}+{event_tag}->{end_state}");
+                (
+                    STATE_TRANSITION_COUNT.with_label_values(&[&name]),
+                    STATE_TRANSITION_LATENCY.with_label_values(&[&name]),
+                )
+            });
         count.inc();
         latency.observe(step_dur.as_nanos() as f64 / 1000.);
     }
@@ -581,7 +591,14 @@ impl State {
                         delivering: slot_data.bid_slot.as_u64(),
                     }),
                 );
-                producers.produce(submission_data.not_sorting(loop_ns));
+                producers.produce(SubmissionHandled {
+                    submission_id: submission_data.submission_id,
+                    block_hash: *submission_data.block_hash(),
+                    loop_ns,
+                    finished_ns: Nanos::now(),
+                    outcome: SubmissionOutcome::NotSorting,
+                    ..Default::default()
+                });
             }
 
             // late get_header
@@ -654,7 +671,14 @@ impl State {
                         )),
                     );
                 }
-                producers.produce(submission_data.not_sorting(loop_ns));
+                producers.produce(SubmissionHandled {
+                    submission_id: submission_data.submission_id,
+                    block_hash: *submission_data.block_hash(),
+                    loop_ns,
+                    finished_ns: Nanos::now(),
+                    outcome: SubmissionOutcome::NotSorting,
+                    ..Default::default()
+                });
             }
 
             // get_header not sorting
@@ -871,21 +895,6 @@ impl Telemetry {
             event_counts: FxHashMap::default(),
             transitions: FxHashMap::default(),
         }
-    }
-
-    fn transition_metrics(
-        &mut self,
-        start: &'static str,
-        event: &'static str,
-        end: &'static str,
-    ) -> &(IntCounter, Histogram) {
-        self.transitions.entry((start, event, end)).or_insert_with(|| {
-            let name = format!("{start}+{event}->{end}");
-            (
-                STATE_TRANSITION_COUNT.with_label_values(&[&name]),
-                STATE_TRANSITION_LATENCY.with_label_values(&[&name]),
-            )
-        })
     }
 
     /// Logged on every slot transition; `bid_slot` is the slot that just

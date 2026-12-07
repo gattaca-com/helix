@@ -51,19 +51,19 @@ versioned_telemetry!(DecodedSubmission, persist = "Helix.Submission.Decoded" =>
     /// Adds the client's send time and how the payload was encoded, compressed and
     /// verified, all zero or the default when migrated from V2.
     #[derive(Default)]
-    #[type_hash_lock(hash = 15590098382879282708)]
+    #[type_hash_lock(hash = 7621508949925775976)]
     DecodedSubmissionV3 {
         add {
             /// When the client says it sent the submission, on its own clock; zero when
             /// it did not say.
             pub client_send_ns: Nanos = Nanos(0),
+            pub decompress_ns: Nanos = Nanos(0),
+            /// Signature verification, zero when it was skipped.
+            pub sigverify_ns: Nanos = Nanos(0),
             pub decompressed_bytes: u32 = 0,
-            pub decompress_ns: u32 = 0,
             /// What the decoder reserved before decompressing: the payload's declared
             /// size, or a guess when it declared none.
             pub size_hint_bytes: u32 = 0,
-            /// Signature verification, zero when it was skipped.
-            pub sigverify_ns: u32 = 0,
             pub compression: PayloadCompression = PayloadCompression::None,
             pub encoding: PayloadEncoding = PayloadEncoding::Json,
             pub _pad2: [u8; 6] = [0; 6]
@@ -128,23 +128,6 @@ versioned_telemetry!(SubmissionRejected, persist = "Helix.Submission.Rejected" =
         pub _pad: [u8; 7],
     }
 );
-
-impl SubmissionRejected {
-    pub fn new(
-        submission_id: Uuid,
-        builder_pubkey: BlsPublicKeyBytes,
-        stage: RejectStage,
-        reason: &str,
-    ) -> Self {
-        Self {
-            submission_id,
-            builder_pubkey,
-            reason: ArrayStr::from_str_truncate(reason),
-            stage,
-            ..Default::default()
-        }
-    }
-}
 
 #[repr(u8)]
 #[derive(
