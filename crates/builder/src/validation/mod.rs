@@ -548,7 +548,8 @@ impl BlockValidator {
             .checked_sub(1)
             .ok_or(ValidationError::ProposerPayment)?;
 
-        let paid = self.recognized_payment_at(executed, message.proposer_fee_recipient, last_ix)?;
+        let paid =
+            self.recognized_payment_at(executed, message.proposer_fee_recipient, last_ix, false)?;
         // The regular path is a single trailing payment for exactly the bid.
         if paid != eu256(message.value) {
             return Err(ValidationError::ProposerPayment);
@@ -577,9 +578,10 @@ impl BlockValidator {
             .ok_or(ValidationError::ProposerPayment)?;
 
         let recipient = message.proposer_fee_recipient;
-        let mut total = self.recognized_payment_at(executed, recipient, last_ix)?;
+        let mut total = self.recognized_payment_at(executed, recipient, last_ix, true)?;
         if base_payment_tx_index != last_ix {
-            total += self.recognized_payment_at(executed, recipient, base_payment_tx_index)?;
+            total +=
+                self.recognized_payment_at(executed, recipient, base_payment_tx_index, true)?;
         }
 
         if total >= eu256(message.value) {
@@ -629,11 +631,16 @@ impl BlockValidator {
 
     /// What the transaction at `ix` pays `recipient`. Zero rather than an error
     /// for anything unrecognised: one bad position must not fail the block.
+    ///
+    /// `multisend` trusts calldata shape alone, with no check on `to` or on value
+    /// moved. Only the relay-built merged path may set it; a builder can forge the
+    /// shape in a transaction that pays nothing.
     fn recognized_payment_at(
         &self,
         executed: &ExecutedBlock,
         recipient: alloy_primitives::Address,
         ix: usize,
+        multisend: bool,
     ) -> Result<EU256, ValidationError> {
         let (Some(tx), Some(receipt)) =
             (executed.block.body.transactions.get(ix), executed.receipts.get(ix))
@@ -655,8 +662,10 @@ impl BlockValidator {
 
         let contributed = if paid_directly || paid_via_forwarder {
             tx.value()
-        } else {
+        } else if multisend {
             eu256(multisend_paid_amount(tx.data(), recipient))
+        } else {
+            EU256::zero()
         };
         if contributed.is_zero() {
             return Ok(EU256::zero());
