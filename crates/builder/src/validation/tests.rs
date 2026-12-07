@@ -1226,6 +1226,63 @@ async fn a_split_payment_is_not_accepted_on_the_regular_path() {
     assert!(matches!(error, ValidationError::ProposerPayment), "{error}");
 }
 
+/// Multisend recognition reads calldata shape only, so on the regular path a
+/// builder could aim the shape at any address and pay nothing.
+#[tokio::test]
+async fn forged_multisend_calldata_does_not_pay_on_the_regular_path() {
+    use alloy_sol_types::SolCall;
+    use helix_common::payment::{SAFE_DELEGATECALL, execTransactionCall, multiSendCall};
+
+    let fixture = Fixture::new().await;
+    let value = U256::from(ETH / 2);
+    let mut entry = vec![0u8];
+    entry.extend_from_slice(fixture.proposer.as_slice());
+    entry.extend_from_slice(&value.to_be_bytes::<32>());
+    entry.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+    let calldata = execTransactionCall {
+        to: Address::repeat_byte(0x88),
+        value: U256::ZERO,
+        data: multiSendCall { transactions: entry.into() }.abi_encode().into(),
+        operation: SAFE_DELEGATECALL,
+        safeTxGas: U256::ZERO,
+        baseGas: U256::ZERO,
+        gasPrice: U256::ZERO,
+        gasToken: Address::ZERO,
+        refundReceiver: Address::ZERO,
+        signatures: Default::default(),
+    }
+    .abi_encode();
+    let txs = vec![
+        fixture.proposer_spend(0),
+        fixture.signed_call(
+            &fixture.signers[0],
+            0,
+            Address::repeat_byte(0x77),
+            U256::ZERO,
+            calldata,
+        ),
+    ];
+    let built =
+        fixture.build_block(fixture.genesis_hash, fixture.genesis_timestamp + 12, txs, Vec::new());
+    let mut message = fixture.bid_trace(&built);
+    message.value = value;
+
+    let error = fixture
+        .validator()
+        .validate(
+            &built.payload,
+            &message,
+            B256::ZERO,
+            &built.requests,
+            &empty_bundle(),
+            false,
+            built.amsterdam(),
+        )
+        .expect_err("calldata shape alone must not count as payment");
+
+    assert!(matches!(error, ValidationError::ProposerPayment), "{error}");
+}
+
 const LISTED: Address = Address::repeat_byte(0x9a);
 const PROBE: Address = Address::repeat_byte(0x9b);
 
