@@ -44,7 +44,7 @@ pub enum ProposerApiError {
     #[error("invalid api key")]
     InvalidApiKey,
 
-    #[error("header stream not admitted")]
+    #[error("stream not admitted")]
     StreamNotAdmitted,
 
     #[error("proposer not registered")]
@@ -160,6 +160,13 @@ pub enum ProposerApiError {
 
     #[error("invalid SignedBuilderRequestAuth: delegate signature verification failed")]
     InvalidDelegatedRequestAuthSignature,
+
+    // Gloas execution payload bid stream
+    #[error("invalid SignedBuilderRequestAuth: X-Request-Auth header {0}")]
+    InvalidRequestAuthHeader(&'static str),
+
+    #[error("bid unchanged")]
+    BidUnchanged,
 }
 
 impl ProposerApiError {
@@ -187,9 +194,9 @@ impl From<DecodeError> for ProposerApiError {
 impl ProposerApiError {
     pub fn status_code(&self) -> StatusCode {
         match self {
-            ProposerApiError::NoBidPrepared | ProposerApiError::GetHeaderRequestTooLate { .. } => {
-                StatusCode::NO_CONTENT
-            }
+            ProposerApiError::NoBidPrepared |
+            ProposerApiError::GetHeaderRequestTooLate { .. } |
+            ProposerApiError::BidUnchanged => StatusCode::NO_CONTENT,
 
             ProposerApiError::HyperError(_) |
             ProposerApiError::AxumError(_) |
@@ -226,6 +233,7 @@ impl ProposerApiError {
             ProposerApiError::MissingTimingHeaders |
             ProposerApiError::RequestAuthDataMismatch |
             ProposerApiError::InvalidDelegatedRequestAuth(_) |
+            ProposerApiError::InvalidRequestAuthHeader(_) |
             ProposerApiError::InvalidProposerSignature => StatusCode::BAD_REQUEST,
 
             // All authentication failures, kept indistinguishable by status

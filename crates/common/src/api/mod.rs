@@ -22,6 +22,8 @@ pub const HEADER_TIMEOUT_MS: &str = "x-timeout-ms";
 pub const HEADER_FORWARDED_FOR: &str = "x-forwarded-for";
 /// When the client started the request, unix millis
 pub const HEADER_START_TIME_UNIX_MS: &str = "date-milliseconds";
+/// Standard padded base64 of the ssz `SignedBuilderRequestAuth`, for a request with no body
+pub const HEADER_REQUEST_AUTH: &str = "x-request-auth";
 
 pub const PATH_PROPOSER_API: &str = "/eth/v1/builder";
 pub const PATH_PROPOSER_API_V2: &str = "/eth/v2/builder";
@@ -36,6 +38,8 @@ pub const PATH_GET_PAYLOAD: &str = "/blinded_blocks";
 // https://github.com/ethereum/builder-specs/blob/main/specs/gloas/builder.md.
 pub const PATH_GET_EXECUTION_PAYLOAD_BID: &str =
     "/execution_payload_bid/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey}";
+pub const PATH_EXECUTION_PAYLOAD_BID_STREAM: &str =
+    "/execution_payload_bid_stream/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey}";
 pub const PATH_SUBMIT_BUILDER_PREFERENCES: &str = "/builder_preferences/{proposer_pubkey}";
 pub const PATH_SUBMIT_SIGNED_BEACON_BLOCK: &str = "/beacon_blocks";
 /// Marks a delegated request auth: its data is an accepted value, this marker, the delegate

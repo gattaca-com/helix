@@ -38,9 +38,10 @@ use crate::{
     spine::messages::GetHeaderServed,
 };
 
-/// Frame layout: `[kind: u8][fork: u8][ssz SignedBuilderBid]`.
-const FRAME_HEADER_LEN: usize = 2;
-const FRAME_KIND_BID: u8 = 1;
+/// Frame layout: `[kind: u8][fork: u8][ssz bid]`. The bid is a `SignedBuilderBid`, or a
+/// `SignedExecutionPayloadBid` on the Gloas bid stream.
+pub(super) const FRAME_HEADER_LEN: usize = 2;
+pub(super) const FRAME_KIND_BID: u8 = 1;
 
 impl<A: Api> ProposerApi<A> {
     #[tracing::instrument(skip_all, err(level = tracing::Level::TRACE), fields(id =% extract_request_id(&headers), slot = params.slot, parent_hash =? params.parent_hash))]
@@ -72,6 +73,7 @@ impl<A: Api> ProposerApi<A> {
             &params,
             &headers,
             &terminating,
+            false,
         )?;
         // Validation refuses a slot without a duty.
         let Some(duty) = duty else { return Err(ProposerApiError::ProposerNotRegistered) };
@@ -337,7 +339,7 @@ fn build_frame(fork: ForkName, bid: &SignedBuilderBid) -> Vec<u8> {
     frame
 }
 
-fn fork_byte(fork: ForkName) -> u8 {
+pub(super) fn fork_byte(fork: ForkName) -> u8 {
     match fork {
         ForkName::Base => 0,
         ForkName::Altair => 1,
