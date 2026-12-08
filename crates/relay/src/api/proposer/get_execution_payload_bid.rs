@@ -21,7 +21,7 @@ use http::{HeaderValue, header::CONTENT_TYPE};
 use ssz::Decode;
 use tracing::{info, warn};
 
-use super::{ProposerApi, delegated_auth::verify_request_auth, get_payload::fork_name_from_header};
+use super::{ProposerApi, get_payload::fork_name_from_header, request_auth::verify_request_auth};
 use crate::{
     api::{
         Api,

@@ -10,7 +10,7 @@ use hyper::StatusCode;
 use ssz::Decode;
 use tracing::{info, warn};
 
-use super::{ProposerApi, delegated_auth::verify_request_auth};
+use super::{ProposerApi, request_auth::verify_request_auth};
 use crate::api::{Api, proposer::error::ProposerApiError};
 
 /// Admits a preference only for a Gloas slot whose scheduled proposer is `proposer_pubkey`.

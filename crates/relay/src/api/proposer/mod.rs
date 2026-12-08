@@ -1,4 +1,3 @@
-mod delegated_auth;
 mod error;
 mod get_execution_payload_bid;
 pub(crate) mod get_header;
@@ -6,6 +5,7 @@ pub(crate) mod get_payload;
 mod header_stream;
 mod ip_tracker;
 mod register;
+mod request_auth;
 mod submit_builder_preferences;
 mod submit_signed_beacon_block;
 mod tile;
