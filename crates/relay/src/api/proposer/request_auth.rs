@@ -7,13 +7,9 @@
 
 use alloy_primitives::{B256, hex};
 use helix_common::api::REQUEST_AUTH_DELEGATE;
-use helix_types::{
-    BuilderRequestAuth, G1Point, RequestAuthData, SigError, SignedBuilderRequestAuth, gloas,
-};
+use helix_types::{BuilderRequestAuth, G1Point, SigError, SignedBuilderRequestAuth, gloas};
 
 use super::error::ProposerApiError;
-
-const NOT_A_DELEGATION: &str = "not ?delegate=0x<pubkey>&signature=0x<signature> in lowercase hex";
 
 /// Verifies `auth`, delegated or plain, and returns whether it was delegated. The caller has
 /// checked its slot.
@@ -39,12 +35,13 @@ pub(super) fn verify_request_auth(
         return Ok(false);
     };
 
-    let invalid = ProposerApiError::InvalidDelegatedRequestAuth;
     if accepted_data.is_empty() {
-        return Err(invalid("delegated auths are not accepted on this relay"));
+        return Err(ProposerApiError::InvalidDelegatedRequestAuth(
+            "delegated auths are not accepted by this builder",
+        ));
     }
     if !accepted_data.iter().any(|accepted| accepted.as_bytes() == &data[..at]) {
-        return Err(invalid("delegated auth names another relay"));
+        return Err(ProposerApiError::RequestAuthDataMismatch);
     }
     // Lowercase only, so a delegation has one spelling at every relay
     let lowercase = |hex: &[u8]| hex.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
@@ -59,20 +56,18 @@ pub(super) fn verify_request_auth(
                 hex::decode_to_array::<_, 96>(signature).ok()?,
             ))
         })
-        .ok_or(invalid(NOT_A_DELEGATION))?;
-    let delegate_key = gloas::decode_pubkey(&delegate)
-        .map_err(|_| invalid("delegate pubkey is not a valid key"))?;
+        .ok_or(ProposerApiError::InvalidDelegatedRequestAuth(
+            "not ?delegate=0x<pubkey>&signature=0x<signature> in lowercase hex",
+        ))?;
+    let delegate_key = gloas::decode_pubkey(&delegate).map_err(|_| {
+        ProposerApiError::InvalidDelegatedRequestAuth("delegate pubkey is not a valid key")
+    })?;
 
     // The slot is the delegated auth's, so the proposer's signature must be for that slot
-    let proposer_auth = SignedBuilderRequestAuth {
-        message: BuilderRequestAuth {
-            data: RequestAuthData(delegate.to_vec().into()),
-            slot: auth.message.slot,
-        },
-        signature: signature.into(),
-    };
     proposer_key()
-        .and_then(|key| proposer_auth.verify_signature(&key, domain))
+        .and_then(|key| {
+            BuilderRequestAuth::verify(&delegate, auth.message.slot, &signature, &key, domain)
+        })
         .map_err(|_| ProposerApiError::InvalidRequestAuthSignature)?;
     auth.verify_signature(&delegate_key, domain)
         .map_err(|_| ProposerApiError::InvalidDelegatedRequestAuthSignature)?;
@@ -81,7 +76,7 @@ pub(super) fn verify_request_auth(
 
 #[cfg(test)]
 mod tests {
-    use helix_types::{BlsPublicKeyBytes, BlsSecretKey, ChainSpec};
+    use helix_types::{BlsPublicKeyBytes, BlsSecretKey, ChainSpec, RequestAuthData};
     use tree_hash::TreeHash;
 
     use super::*;
@@ -140,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_vector() {
+    fn matches_the_vector_shared_with_commit_boost() {
         let (proposer_auth, auth) = delegated(EXPECTED_DATA, SLOT);
         assert_eq!(pubkey(&PROPOSER_SECRET).to_string(), PROPOSER_PUBKEY);
         assert_eq!(pubkey(&DELEGATE_SECRET).to_string(), DELEGATE_PUBKEY);
@@ -157,7 +152,7 @@ mod tests {
 
     /// Each auth here is a valid delegated one with one thing changed, which the case names
     #[test]
-    fn refusals() {
+    fn refuses_a_malformed_or_wrongly_signed_delegation() {
         let (proposer_auth, valid) = delegated(EXPECTED_DATA, SLOT);
         let data = String::from_utf8(valid.message.data.to_vec()).unwrap();
         let resigned = |data: String| sign(&DELEGATE_SECRET, data.as_bytes(), SLOT);
@@ -168,35 +163,63 @@ mod tests {
         let not_a_key =
             format!("{EXPECTED_DATA}?delegate=0x{}&signature={not_a_key}", "00".repeat(48));
 
-        let cases: [(&str, SignedBuilderRequestAuth, u16); 14] = [
-            ("a longer hostname", delegated("relay.example.com.evil", SLOT).1, 400),
-            ("a shorter hostname", delegated("relay.example.co", SLOT).1, 400),
-            ("uppercase hex", resigned(data.replacen("0x8b", "0x8B", 1)), 400),
-            ("uppercase signature hex", resigned(data.replacen("0xa186", "0xA186", 1)), 400),
-            ("no 0x", resigned(data.replacen("=0x", "=", 1)), 400),
-            ("an uppercase 0X", resigned(data.replacen("=0x", "=0X", 1)), 400),
+        let malformed = || {
+            ProposerApiError::InvalidDelegatedRequestAuth(
+                "not ?delegate=0x<pubkey>&signature=0x<signature> in lowercase hex",
+            )
+        };
+        let cases: [(&str, SignedBuilderRequestAuth, ProposerApiError); 14] = [
+            (
+                "a longer hostname",
+                delegated("relay.example.com.evil", SLOT).1,
+                ProposerApiError::RequestAuthDataMismatch,
+            ),
+            (
+                "a shorter hostname",
+                delegated("relay.example.co", SLOT).1,
+                ProposerApiError::RequestAuthDataMismatch,
+            ),
+            ("uppercase hex", resigned(data.replacen("0x8b", "0x8B", 1)), malformed()),
+            (
+                "uppercase signature hex",
+                resigned(data.replacen("0xa186", "0xA186", 1)),
+                malformed(),
+            ),
+            ("no 0x", resigned(data.replacen("=0x", "=", 1)), malformed()),
+            ("an uppercase 0X", resigned(data.replacen("=0x", "=0X", 1)), malformed()),
             (
                 "an uppercase signature 0X",
                 resigned(data.replacen("&signature=0x", "&signature=0X", 1)),
-                400,
+                malformed(),
             ),
-            ("the hostname in another case", delegated("Relay.example.com", SLOT).1, 400),
-            ("a renamed param", resigned(data.replacen("&signature=", "&sig=", 1)), 400),
-            ("a param after", resigned(format!("{data}&ofac=true")), 400),
-            ("a param between", resigned(data.replacen("&sig", "&ofac=true&sig", 1)), 400),
-            ("not a key", resigned(not_a_key), 400),
+            (
+                "the hostname in another case",
+                delegated("Relay.example.com", SLOT).1,
+                ProposerApiError::RequestAuthDataMismatch,
+            ),
+            ("a renamed param", resigned(data.replacen("&signature=", "&sig=", 1)), malformed()),
+            ("a param after", resigned(format!("{data}&ofac=true")), malformed()),
+            ("a param between", resigned(data.replacen("&sig", "&ofac=true&sig", 1)), malformed()),
+            (
+                "not a key",
+                resigned(not_a_key),
+                ProposerApiError::InvalidDelegatedRequestAuth("delegate pubkey is not a valid key"),
+            ),
             // The delegate signed it, but the proposer signed another slot
             (
                 "the proposer's signature",
                 resigned(data.replacen(&proposer_signature, &other_slot_signature, 1)),
-                401,
+                ProposerApiError::InvalidRequestAuthSignature,
             ),
-            ("signed by the proposer", sign(&PROPOSER_SECRET, data.as_bytes(), SLOT), 401),
+            (
+                "signed by the proposer",
+                sign(&PROPOSER_SECRET, data.as_bytes(), SLOT),
+                ProposerApiError::InvalidDelegatedRequestAuthSignature,
+            ),
         ];
-        for (name, auth, status) in cases {
+        for (name, auth, expected) in cases {
             let err = verify(&auth).expect_err(name);
-            let message = err.to_string();
-            assert_eq!(err.status_code().as_u16(), status, "{name}: {message}");
+            assert_eq!(err.to_string(), expected.to_string(), "{name}");
         }
     }
 
@@ -207,13 +230,13 @@ mod tests {
         let Err(ProposerApiError::InvalidDelegatedRequestAuth(reason)) = refused else {
             panic!("{refused:?}")
         };
-        assert_eq!(reason, "delegated auths are not accepted on this relay");
+        assert_eq!(reason, "delegated auths are not accepted by this builder");
     }
 
     /// Without `?delegate=` the plain check runs, which refuses the proposer's auth naming the
     /// delegate: anyone holding a delegated auth can rebuild it
     #[test]
-    fn plain_requests() {
+    fn an_auth_without_a_delegation_takes_the_plain_check() {
         let (naming_the_delegate, _) = delegated(EXPECTED_DATA, SLOT);
         let naming_this_relay = sign(&PROPOSER_SECRET, EXPECTED_DATA.as_bytes(), SLOT);
         let signed_by_another_key = sign(&[0x33; 32], EXPECTED_DATA.as_bytes(), SLOT);

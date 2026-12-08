@@ -13,10 +13,6 @@ pub const PATH_DATA_ADJUSTMENTS: &str = "/adjustments";
 pub const PATH_MERGED_BLOCKS: &str = "/merged_blocks";
 pub const PATH_MERGED_TXS: &str = "/merged_txs";
 
-/// Marks a delegated request auth: its data is an accepted value, this marker, the delegate
-/// pubkey and the proposer's signature
-pub const REQUEST_AUTH_DELEGATE: &str = "?delegate=";
-
 /// Auth token, a uuid. Registered by the proposer, then required to open a
 /// header stream for it.
 pub const HEADER_API_KEY: &str = "x-api-key";
@@ -42,6 +38,9 @@ pub const PATH_GET_EXECUTION_PAYLOAD_BID: &str =
     "/execution_payload_bid/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey}";
 pub const PATH_SUBMIT_BUILDER_PREFERENCES: &str = "/builder_preferences/{proposer_pubkey}";
 pub const PATH_SUBMIT_SIGNED_BEACON_BLOCK: &str = "/beacon_blocks";
+/// Marks a delegated request auth: its data is an accepted value, this marker, the delegate
+/// pubkey and the proposer's signature
+pub const REQUEST_AUTH_DELEGATE: &str = "?delegate=";
 
 pub const PATH_DATA_API: &str = "/relay/v1/data";
 pub const PATH_DATA_API_V2: &str = "/relay/v2/data";

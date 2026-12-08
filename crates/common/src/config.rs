@@ -127,8 +127,8 @@ pub struct ClickhouseConfig {
 }
 
 impl RelayConfig {
-    /// `verify_request_auth` treats any data containing `REQUEST_AUTH_DELEGATE` as a delegated
-    /// auth, so an accepted value containing it could only fail as a plain one.
+    /// Data containing [`REQUEST_AUTH_DELEGATE`] is read as a delegated auth, so an accepted value
+    /// containing it could never match a plain one.
     pub fn validate_request_auth_data(&self) -> eyre::Result<()> {
         ensure!(
             !self.request_auth_data.iter().any(|data| data.contains(REQUEST_AUTH_DELEGATE)),

@@ -262,10 +262,15 @@ mod tests {
     /// no `Host` header with a 400 that is not JSON, which fails the payload reveal
     #[test]
     fn publish_execution_payload_envelope_sends_the_path_and_a_host_header() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let head = std::thread::spawn(move || {
-            use std::io::{Read, Write};
+        let head = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
