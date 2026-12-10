@@ -21,7 +21,7 @@ use http::{HeaderValue, header::CONTENT_TYPE};
 use ssz::Decode;
 use tracing::{info, warn};
 
-use super::{ProposerApi, get_payload::fork_name_from_header};
+use super::{ProposerApi, get_payload::fork_name_from_header, request_auth::verify_request_auth};
 use crate::{
     api::{
         Api,
@@ -66,19 +66,16 @@ impl<A: Api> ProposerApi<A> {
                 request_slot: params.slot,
             });
         }
-        super::check_request_auth_data(
-            &proposer_api.relay_config.request_auth_data,
+        let delegated = verify_request_auth(
             &signed_request_auth,
+            &proposer_api.relay_config.request_auth_data,
+            proposer_api.chain_info.request_auth_domain,
+            || {
+                proposer_api
+                    .local_cache
+                    .proposer_key(Slot::new(params.slot), &params.proposer_pubkey)
+            },
         )?;
-
-        proposer_api
-            .local_cache
-            .proposer_key(Slot::new(params.slot), &params.proposer_pubkey)
-            .and_then(|key| {
-                signed_request_auth
-                    .verify_signature(&key, proposer_api.chain_info.request_auth_domain)
-            })
-            .map_err(|_| ProposerApiError::InvalidRequestAuthSignature)?;
         let mut trace = GetHeaderTrace {
             receive: timings.on_receive_ns,
             validation_complete: utcnow_ns(),
@@ -91,6 +88,7 @@ impl<A: Api> ProposerApi<A> {
             auth_slot,
             auth_data_len,
             %auth_data,
+            delegated,
             parent_hash = ?params.parent_hash,
             parent_root = ?params.parent_root,
             proposer_pubkey = ?params.proposer_pubkey,

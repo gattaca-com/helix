@@ -101,7 +101,7 @@ pub struct RelayConfig {
     pub operator_config: Option<OperatorConfig>,
     pub blacklist_provider: Option<Url>,
     /// Accepted Gloas `auth.message.data` values, normally our hostnames; empty disables the
-    /// check.
+    /// check and refuses delegated auths.
     #[serde(default)]
     pub request_auth_data: Vec<String>,
 }
@@ -127,6 +127,16 @@ pub struct ClickhouseConfig {
 }
 
 impl RelayConfig {
+    /// Data containing [`REQUEST_AUTH_DELEGATE`] is read as a delegated auth, so an accepted value
+    /// containing it could never match a plain one.
+    pub fn validate_request_auth_data(&self) -> eyre::Result<()> {
+        ensure!(
+            !self.request_auth_data.iter().any(|data| data.contains(REQUEST_AUTH_DELEGATE)),
+            "request_auth_data entries must not contain '{REQUEST_AUTH_DELEGATE}'"
+        );
+        Ok(())
+    }
+
     pub fn bind_addrs(&self, port: u16) -> Vec<SocketAddr> {
         assert!(!self.bind_ips.is_empty(), "bind_ips is empty");
         assert!(
@@ -939,6 +949,18 @@ mod tests {
         assert_eq!(config.max_merged_bid_age_ms_for(Some("slow-builder")), 600);
         assert_eq!(config.max_merged_bid_age_ms_for(Some("other")), 250);
         assert_eq!(config.max_merged_bid_age_ms_for(None), 250);
+    }
+
+    #[test]
+    fn request_auth_data_cannot_contain_the_delegation_marker() {
+        let mut config = RelayConfig::empty_for_test();
+        for (data, valid) in [
+            (&["relay.example.com"][..], true),
+            (&["relay.example.com", "relay.example.com?delegate=x"], false),
+        ] {
+            config.request_auth_data = data.iter().map(|d| d.to_string()).collect();
+            assert_eq!(config.validate_request_auth_data().is_ok(), valid, "{data:?}");
+        }
     }
 
     #[test]

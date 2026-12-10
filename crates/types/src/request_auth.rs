@@ -36,11 +36,16 @@ pub struct SignedBuilderRequestAuth {
     pub signature: BlsSignatureBytes,
 }
 
-impl SignedBuilderRequestAuth {
-    /// `pubkey` is resolved from the `proposer_pubkey` path parameter, not carried inside
-    /// `BuilderRequestAuth` itself. `domain` is `ChainInfo::request_auth_domain`.
-    pub fn verify_signature(&self, pubkey: &G1Point, domain: B256) -> Result<(), SigError> {
-        let data = &self.message.data;
+impl BuilderRequestAuth {
+    /// Verifies `signature` over the auth with this `data` and `slot`, so a caller holding the
+    /// parts needs no owned auth. `domain` is `ChainInfo::request_auth_domain`.
+    pub fn verify(
+        data: &[u8],
+        slot: u64,
+        signature: &[u8],
+        pubkey: &G1Point,
+        domain: B256,
+    ) -> Result<(), SigError> {
         // Decoding does not enforce the SSZ limit; `merkleize_bytes` requires
         // the input to fit within its chunk capacity.
         if data.len() > U4096::USIZE {
@@ -48,10 +53,24 @@ impl SignedBuilderRequestAuth {
         }
         let root = merkleize(&[
             mix_in_length(&merkleize_bytes(data, U4096::USIZE / 32), data.len()),
-            uint64_chunk(self.message.slot),
+            uint64_chunk(slot),
         ]);
-        let signature = gloas::decode_signature(self.signature.as_slice())?;
+        let signature = gloas::decode_signature(signature)?;
         gloas::bls_verify_point(pubkey, &signature, gloas::signing_root(B256::from(root), domain))
+    }
+}
+
+impl SignedBuilderRequestAuth {
+    /// `pubkey` is resolved from the `proposer_pubkey` path parameter, not carried inside
+    /// `BuilderRequestAuth` itself. `domain` is `ChainInfo::request_auth_domain`.
+    pub fn verify_signature(&self, pubkey: &G1Point, domain: B256) -> Result<(), SigError> {
+        BuilderRequestAuth::verify(
+            &self.message.data,
+            self.message.slot,
+            self.signature.as_slice(),
+            pubkey,
+            domain,
+        )
     }
 }
 
