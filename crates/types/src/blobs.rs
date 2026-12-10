@@ -3,7 +3,9 @@ use std::sync::Arc;
 use lh_types::{ForkName, ForkVersionDecode};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use silver_crypto_simd::kzg::CELLS_PER_EXT_BLOB;
+use silver_crypto_simd::kzg::{
+    BYTES_PER_CELL, CELLS_PER_EXT_BLOB, CellBatchVerifier, CellExtender,
+};
 use ssz::DecodeError;
 use ssz_derive::{Decode, Encode};
 
@@ -14,6 +16,33 @@ use crate::{
 
 pub type Blob = Arc<alloy_consensus::Blob>;
 pub type Blobs = Vec<Arc<alloy_consensus::Blob>>;
+
+#[derive(Default)]
+pub struct BlobVerifier {
+    extender: CellExtender,
+    verifier: CellBatchVerifier,
+    cells: Vec<[u8; BYTES_PER_CELL]>,
+    commitments: Vec<[u8; 48]>,
+    proofs: Vec<[u8; 48]>,
+    indices: Vec<u64>,
+}
+
+impl BlobVerifier {
+    pub fn verify(&mut self, blob: &Blob, commitment: &KzgCommitment, proofs: &[KzgProof]) -> bool {
+        self.cells.resize(CELLS_PER_EXT_BLOB, [0; BYTES_PER_CELL]);
+        let Some(cells) = self.cells.first_chunk_mut() else { return false };
+        if !self.extender.compute(&blob.0, cells) {
+            return false;
+        }
+        self.commitments.clear();
+        self.commitments.resize(CELLS_PER_EXT_BLOB, commitment.0);
+        self.proofs.clear();
+        self.proofs.extend(proofs.iter().map(|proof| proof.0));
+        self.indices.clear();
+        self.indices.extend(0..CELLS_PER_EXT_BLOB as u64);
+        self.verifier.verify(&self.commitments, &self.indices, &self.cells, &self.proofs)
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, ssz_derive::Encode)]
 pub struct BlobsBundle {

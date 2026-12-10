@@ -31,7 +31,7 @@ use helix_tcp_types::merging::{
     relay_to_builder::{MergeableBlockV1, SlotStartV1},
 };
 use helix_types::{
-    BidTrace, BlobWithMetadata, BlobsBundle, BlsPublicKeyBytes, HydrationCache,
+    BidTrace, BlobVerifier, BlobWithMetadata, BlobsBundle, BlsPublicKeyBytes, HydrationCache,
     SignedBidSubmission, Submission, payload_to_v3,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -42,8 +42,8 @@ use uuid::Uuid;
 use crate::{
     HelixSpine, SubmissionDataWithSpan,
     block_merging::{
-        append_frame, appended_tx_hashes, merged_block_to_response, observe_pipe, order_ref_hash,
-        order_to_ref, submission_blob_sidecars,
+        append_frame, appended_tx_hashes, calculate_versioned_hash, merged_block_to_response,
+        observe_pipe, order_ref_hash, order_to_ref,
         unbundling::{OrderTxs, find_unbundled_txs},
     },
     housekeeper::SlotUpdate,
@@ -115,6 +115,7 @@ struct SlotState {
     /// unbundling check on incoming merged blocks.
     order_txs: Vec<OrderTxs>,
     tx_builders: FxHashMap<B256, Vec<BlsPublicKeyBytes>>,
+    bad_blob_builders: FxHashSet<BlsPublicKeyBytes>,
 }
 
 #[derive(Clone, Copy)]
@@ -175,6 +176,7 @@ pub struct BlockMergingTile {
     /// versioned hash, so an appended blob tx can be re-attached regardless of which
     /// builder's submission it originated from. Cleared on slot transition.
     blob_sidecars: FxHashMap<B256, BlobWithMetadata>,
+    blob_verifier: BlobVerifier,
     /// Memoizes keccak256(tx bytes), shared by the outgoing per-submission
     /// hashing and the incoming merged-block check. Cleared on slot transition.
     tx_hash_cache: FxHashMap<Bytes, B256>,
@@ -445,6 +447,7 @@ impl BlockMergingTile {
             chain_info,
             hydration_cache: HydrationCache::new(),
             blob_sidecars: FxHashMap::default(),
+            blob_verifier: BlobVerifier::default(),
             tx_hash_cache: FxHashMap::default(),
             ping: Repeater::every(Duration::from_secs(PING_INTERVAL_S)),
             ping_nonce: 0,
@@ -905,7 +908,23 @@ impl BlockMergingTile {
 
         // Cache this submission's own blob sidecars so any of its blob txs that get merged
         // into another builder's base block can be re-attached from here later.
-        self.blob_sidecars.extend(submission_blob_sidecars(&bundle));
+        if !self.slot.bad_blob_builders.contains(&message.builder_pubkey) {
+            for (blob, commitment, proofs) in bundle.iter_blobs() {
+                let hash = calculate_versioned_hash(*commitment);
+                if self.blob_sidecars.contains_key(&hash) {
+                    continue;
+                }
+                if !self.blob_verifier.verify(blob, commitment, proofs) {
+                    self.slot.bad_blob_builders.insert(message.builder_pubkey);
+                    break;
+                }
+                self.blob_sidecars.insert(hash, BlobWithMetadata {
+                    commitment: *commitment,
+                    proofs: proofs.to_vec(),
+                    blob: blob.clone(),
+                });
+            }
+        }
 
         let block_tx_count = execution_payload.payload_inner.payload_inner.transactions.len();
         let mut merge_orders = Vec::with_capacity(merging.orders.len());
