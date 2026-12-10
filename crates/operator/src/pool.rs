@@ -1,9 +1,5 @@
 //! Shared collateral pool state. Phase 1 of the v4 optimistic spec: retain and replay protocol
 //! state and compute available collateral. Pure; no I/O.
-//!
-//! A pool is identified by `collateral_id` (equal to `builder_info.builder_id`). The binding
-//! `pubkey -> collateral_id` is write-once and permanent; member sets are append-only, so a
-//! pool's members are exactly the pubkeys bound to it.
 
 use alloy_primitives::U256;
 use helix_common::PromotionMode;
@@ -122,6 +118,7 @@ pub(crate) struct PoolState {
     binding: FxHashMap<BlsPublicKeyBytes, CollateralId>,
     pools: FxHashMap<CollateralId, Pool>,
     dropped: FxHashSet<CollateralId>,
+    local_sets: FxHashMap<CollateralId, Vec<BlsPublicKeyBytes>>,
 }
 
 impl PoolState {
@@ -136,6 +133,7 @@ impl PoolState {
             binding: FxHashMap::default(),
             pools: FxHashMap::default(),
             dropped,
+            local_sets: FxHashMap::default(),
         }
     }
 
@@ -165,44 +163,89 @@ impl PoolState {
         Ok(true)
     }
 
-    /// Member sets are append-only, so this is a union: an omitted pubkey is never a removal.
-    /// Operators are seeded with the same membership out of band, so a set omitting a bound
-    /// pubkey is a sender that has not caught up, not a retirement.
     pub(crate) fn apply_membership(
         &mut self,
         membership: &CollateralMembership,
     ) -> Result<bool, PoolError> {
-        if self.dropped.contains(&membership.collateral_id) {
+        let collateral_id = &membership.collateral_id;
+        if self.dropped.contains(collateral_id) ||
+            self.pools.get(collateral_id).is_some_and(|pool| membership.ts_ms <= pool.seen_ts)
+        {
             return Ok(false);
         }
         // Validate the whole set before mutating anything: two operators accepting different
         // subsets would diverge undetected.
         for pubkey in &membership.builder_pubkeys {
             if let Some(existing) = self.binding.get(pubkey) &&
-                existing != &membership.collateral_id
+                existing != collateral_id
             {
                 return Err(PoolError::BindingConflict {
                     pubkey: *pubkey,
                     existing: existing.clone(),
-                    proposed: membership.collateral_id.clone(),
+                    proposed: collateral_id.clone(),
                 });
             }
         }
 
-        let mut changed = false;
+        let keep = |pubkey: &BlsPublicKeyBytes| membership.builder_pubkeys.contains(pubkey);
+        let pool = self.pool_mut(collateral_id);
+        pool.seen_ts = membership.ts_ms;
+        pool.members.retain(keep);
+        let bound = self.binding.len();
+        self.binding.retain(|pubkey, id| id != collateral_id || keep(pubkey));
+        let mut changed = bound != self.binding.len();
         for pubkey in &membership.builder_pubkeys {
-            changed |= self.bind(*pubkey, &membership.collateral_id)?;
+            changed |= self.bind(*pubkey, collateral_id)?;
         }
-        let pool = self.pool_mut(&membership.collateral_id);
-        pool.seen_ts = pool.seen_ts.max(membership.ts_ms);
         Ok(changed)
     }
 
-    /// The pool's full member set, for publication. Membership reaches the wire from here and
-    /// nowhere else, so a peer never sees a set that omits members it already holds.
-    pub(crate) fn membership(&self, collateral_id: &[u8]) -> Option<CollateralMembership> {
+    pub(crate) fn local_edit(
+        &mut self,
+        local: &CollateralMembership,
+    ) -> Option<CollateralMembership> {
+        let collateral_id = &local.collateral_id;
+        if self.dropped.contains(collateral_id) {
+            return None;
+        }
+        let previous =
+            self.local_sets.insert(collateral_id.clone(), local.builder_pubkeys.clone())?;
+        let builder_pubkeys = match self.pools.get(collateral_id).filter(|pool| pool.seen_ts > 0) {
+            None if local.builder_pubkeys.is_empty() => return None,
+            None => local.builder_pubkeys.clone(),
+            Some(_) if previous == local.builder_pubkeys => return None,
+            Some(pool) => {
+                let mut edited: Vec<_> = pool
+                    .members
+                    .iter()
+                    .filter(|key| !previous.contains(key) || local.builder_pubkeys.contains(key))
+                    .copied()
+                    .collect();
+                for key in &local.builder_pubkeys {
+                    if !previous.contains(key) && !edited.contains(key) {
+                        edited.push(*key);
+                    }
+                }
+                if edited == pool.members {
+                    return None;
+                }
+                edited
+            }
+        };
+        Some(CollateralMembership {
+            ts_ms: local.ts_ms,
+            collateral_id: collateral_id.clone(),
+            builder_pubkeys,
+        })
+    }
+
+    pub(crate) fn is_bound(&self, pubkey: &BlsPublicKeyBytes) -> bool {
+        self.binding.contains_key(pubkey)
+    }
+
+    fn membership(&self, collateral_id: &[u8]) -> Option<CollateralMembership> {
         let pool = self.pools.get(collateral_id)?;
-        (!pool.members.is_empty()).then(|| CollateralMembership {
+        (pool.seen_ts > 0).then(|| CollateralMembership {
             ts_ms: pool.seen_ts,
             collateral_id: collateral_id.to_vec(),
             builder_pubkeys: pool.members.clone(),
@@ -218,10 +261,6 @@ impl PoolState {
         if self.dropped.contains(&collateral.collateral_id) {
             return Ok(false);
         }
-        // Only membership makes a pool id real, so collateral for an id with no members is
-        // either corrupt or ahead of the membership that defines it. Rejecting it keeps a
-        // malformed id from taking a slot against MAX_UNBOUND_POOLS; the owner republishes
-        // collateral on its resync, so a message that merely arrived early is not lost.
         let pool = match self.pools.get_mut(&collateral.collateral_id) {
             Some(pool) if !pool.members.is_empty() => pool,
             _ => {
@@ -231,7 +270,11 @@ impl PoolState {
             }
         };
         match pool.collateral.get(&group) {
-            Some((_, ts_ms)) if collateral.ts_ms <= *ts_ms => Ok(false),
+            Some((wei, ts_ms))
+                if collateral.ts_ms <= *ts_ms || *wei == collateral.collateral_wei =>
+            {
+                Ok(false)
+            }
             _ => {
                 pool.collateral.insert(group, (collateral.collateral_wei, collateral.ts_ms));
                 Ok(true)
@@ -616,22 +659,6 @@ mod tests {
         });
         assert!(matches!(conflict, Err(PoolError::BindingConflict { .. })));
         assert!(!state.binding.contains_key(&k2), "k2 must not be bound by a rejected set");
-    }
-
-    /// Operators publish disjoint sets until they converge. A set that omits a bound pubkey, of
-    /// any age, adds its own members and drops nothing; publication then carries the union.
-    #[test]
-    fn disjoint_member_sets_merge_into_one_pool() {
-        let [k1, k2] = [0; 2].map(|_| BlsPublicKeyBytes::random());
-        let mut state = state();
-        apply(&mut state, &members(5, C1, &[k1])).unwrap();
-
-        assert!(apply(&mut state, &members(9, C1, &[k2])).unwrap());
-        assert!(!apply(&mut state, &members(1, C1, &[k1])).unwrap());
-
-        let published = state.membership(C1).unwrap();
-        assert_eq!(published.builder_pubkeys, vec![k1, k2]);
-        assert_eq!(published.ts_ms, 9);
     }
 
     /// Retained and inert until the pool is known. Dropping it would make state order-dependent.

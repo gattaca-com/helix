@@ -286,7 +286,9 @@ impl LocalCache {
         &self,
         views: impl Iterator<Item = (u32, Vec<u8>, U256, bool)>,
         bindings: impl Iterator<Item = (BlsPublicKeyBytes, u32, bool)>,
+        is_bound: impl Fn(&BlsPublicKeyBytes) -> bool,
     ) {
+        self.pool_binding.retain(|pubkey, _| is_bound(pubkey));
         for (pool, collateral_id, available, promoted) in views {
             self.pool_view.insert(pool, PoolView { collateral_id, available, promoted });
         }
@@ -316,13 +318,11 @@ impl LocalCache {
                 continue;
             };
             let collateral = mref.value().collateral;
-            builders
-                .entry(id.to_owned())
-                .and_modify(|(keys, wei)| {
-                    keys.push(*mref.key());
-                    *wei = (*wei).max(collateral);
-                })
-                .or_insert((vec![*mref.key()], collateral));
+            let (keys, wei) = builders.entry(id.to_owned()).or_default();
+            if !collateral.is_zero() {
+                keys.push(*mref.key());
+            }
+            *wei = (*wei).max(collateral);
         }
         builders
     }
@@ -709,7 +709,6 @@ mod tests {
         cache.update_builder_infos(
             &[
                 BuilderConfig { pub_key: paired, builder_info: info(U256::from(10), Some("A")) },
-                // Written out of step with its group, e.g. by the admin collateral endpoint.
                 BuilderConfig { pub_key: sibling, builder_info: info(U256::ZERO, Some("A")) },
                 BuilderConfig { pub_key: zero, builder_info: info(U256::ZERO, Some("B")) },
                 BuilderConfig { pub_key: unpooled, builder_info: info(U256::from(5), None) },
@@ -722,9 +721,9 @@ mod tests {
 
         let (members, collateral) = &pools["A"];
         assert_eq!(*collateral, U256::from(10));
-        assert_eq!(members.len(), 2);
+        assert_eq!(members, &vec![paired]);
 
-        assert_eq!(pools["B"].1, U256::ZERO, "a zero-backed pool is still published");
+        assert!(pools["B"].0.is_empty(), "an emptied pool is still published");
     }
 
     /// The mode decides who owns admission. Below `Follow`, `builder_info` plus summed operator
@@ -764,13 +763,14 @@ mod tests {
         cache.update_pool_state(
             [(0, b"A".to_vec(), U256::from(7), true)].into_iter(),
             [(pubkey, 0, false)].into_iter(),
+            |_| true,
         );
         let followed = cache.get_builder_info(&pubkey).unwrap();
         assert_eq!(followed.collateral, U256::from(7), "available, net of reservations");
         assert!(followed.is_optimistic);
 
         // A retained report demotes the key alone; the pool budget is untouched.
-        cache.update_pool_state(std::iter::empty(), [(pubkey, 0, true)].into_iter());
+        cache.update_pool_state(std::iter::empty(), [(pubkey, 0, true)].into_iter(), |_| true);
         let reported = cache.get_builder_info(&pubkey).unwrap();
         assert_eq!(reported.collateral, U256::from(7));
         assert!(!reported.is_optimistic);
@@ -811,6 +811,7 @@ mod tests {
         cache.update_pool_state(
             [(0, b"A".to_vec(), U256::from(7), true)].into_iter(),
             [(named, 0, false), (sibling, 0, false)].into_iter(),
+            |_| true,
         );
         assert!(cache.get_builder_info(&sibling).unwrap().is_optimistic);
         assert_eq!(cache.get_builder_info(&sibling).unwrap().collateral, U256::from(7));

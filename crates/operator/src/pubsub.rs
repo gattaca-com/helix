@@ -166,6 +166,13 @@ pub(super) async fn run_operator_connection(
         tokio::select! {
             to_send = outgoing.recv() => match to_send {
                 Ok(msg) => {
+                    let msg = match msg {
+                        OperatorMessage::Membership(local) => match pool.local_edit(&local) {
+                            Some(edit) => OperatorMessage::Membership(edit),
+                            None => continue,
+                        },
+                        msg => msg,
+                    };
                     // An error here is a local bug: we published a message that contradicts our
                     // own state.
                     let transmit = match &msg {
@@ -183,31 +190,21 @@ pub(super) async fn run_operator_connection(
                             tracing::warn!("builder has no builder_id; report carries no pool");
                             true
                         }
+                        Err(PoolError::UnknownPool { .. }) => false,
                         Err(e) => {
                             tracing::error!(%e, "local operator message rejected by pool state");
                             false
                         }
                     };
                     if transmit && promotion_mode.applies() {
-                        local_cache.update_pool_state(pool.pool_records(), pool.key_records());
+                        local_cache.update_pool_state(pool.pool_records(), pool.key_records(), |key| pool.is_bound(key));
                     }
                     if transmit && !connected_peers.is_empty() {
-                        // Membership goes out as the pool's set, not the locally configured one.
-                        // Both are seeded alike out of band, so they agree in steady state; until
-                        // they do, publishing the local set would retract members a peer holds.
-                        let bytes = match &msg {
-                            OperatorMessage::Membership(m) => pool
-                                .membership(&m.collateral_id)
-                                .map(|m| OperatorMessage::Membership(m).as_ssz_bytes()),
-                            _ => Some(msg.as_ssz_bytes()),
-                        };
-                        if let Some(bytes) = bytes {
-                            publish_operator_message(
-                                &mut swarm.behaviour_mut().gossipsub,
-                                &operator_topic,
-                                bytes,
-                            );
-                        }
+                        publish_operator_message(
+                            &mut swarm.behaviour_mut().gossipsub,
+                            &operator_topic,
+                            msg.as_ssz_bytes(),
+                        );
                     }
                 }
                 Err(_) => break, // channel closed
@@ -276,9 +273,6 @@ pub(super) async fn run_operator_connection(
                                             tracing::warn!(operator = operator.name, "pool state at capacity, message dropped");
                                             false
                                         }
-                                        // Benign and self-healing when collateral merely outran
-                                        // its membership: the sender republishes on its resync.
-                                        // Persistent means a corrupt id, so keep it below error.
                                         Err(e @ PoolError::UnknownPool { .. }) => {
                                             tracing::warn!(%e, operator = operator.name, "collateral dropped");
                                             false
@@ -304,7 +298,7 @@ pub(super) async fn run_operator_connection(
 
                                     if forward && promotion_mode.applies() {
                                         local_cache
-                                            .update_pool_state(pool.pool_records(), pool.key_records());
+                                            .update_pool_state(pool.pool_records(), pool.key_records(), |key| pool.is_bound(key));
                                     }
 
                                     // Always handle payload messages

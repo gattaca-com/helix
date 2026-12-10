@@ -73,8 +73,6 @@ pub struct BuilderCollateral {
     pub operator_group: Option<Vec<u8>>,
 }
 
-/// Complete membership of a pool. Never a delta. Member sets are append-only: a pubkey is never
-/// removed from a pool and a retired pubkey is never reused.
 #[derive(Clone, Debug, Decode, Encode)]
 pub struct CollateralMembership {
     /// Timestamp of the message.

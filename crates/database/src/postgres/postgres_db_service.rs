@@ -2154,15 +2154,14 @@ impl PostgresDatabaseService {
     ) -> Result<(), DatabaseError> {
         let client = self.high_priority_pool.get().await?;
 
-        // Collateral is per builder_id (the pool), replicated across that group's rows. Writing
-        // one row leaves the group inconsistent, and `all_builder_local_collateral` then reads
-        // whichever row it sees first. The public_key arm covers a row with no builder_id.
         let rows_affected = client
             .execute(
                 "
                     UPDATE builder_info SET collateral = $1
                     WHERE public_key = $2
-                       OR (builder_id IS NOT NULL
+                       OR ($1 > 0
+                           AND collateral > 0
+                           AND builder_id IS NOT NULL
                            AND builder_id = (
                                SELECT builder_id FROM builder_info WHERE public_key = $2
                            ))
