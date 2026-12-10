@@ -668,6 +668,7 @@ impl RouterConfig {
             Route::GetPayload,
             Route::GetPayloadV2,
             Route::GetExecutionPayloadBid,
+            Route::ExecutionPayloadBidStream,
             Route::SubmitBuilderPreferences,
             Route::SubmitSignedBeaconBlock,
         ]);
@@ -721,7 +722,8 @@ impl RouterConfig {
         let is_get_header_instance = routes.contains(&Route::ProposerApi) ||
             routes.contains(&Route::GetHeader) ||
             routes.contains(&Route::HeaderStream) ||
-            routes.contains(&Route::GetExecutionPayloadBid);
+            routes.contains(&Route::GetExecutionPayloadBid) ||
+            routes.contains(&Route::ExecutionPayloadBidStream);
         let is_submission_instance =
             routes.contains(&Route::BuilderApi) || routes.contains(&Route::SubmitBlock);
 
@@ -798,6 +800,7 @@ pub enum Route {
     PromoteBuilder,
     Blacklist,
     GetExecutionPayloadBid,
+    ExecutionPayloadBidStream,
     SubmitBuilderPreferences,
     SubmitSignedBeaconBlock,
 }
@@ -819,6 +822,9 @@ impl Route {
             Route::GetPayloadV2 => format!("{PATH_PROPOSER_API_V2}{PATH_GET_PAYLOAD}"),
             Route::GetExecutionPayloadBid => {
                 format!("{PATH_PROPOSER_API}{PATH_GET_EXECUTION_PAYLOAD_BID}")
+            }
+            Route::ExecutionPayloadBidStream => {
+                format!("{PATH_PROPOSER_API}{PATH_EXECUTION_PAYLOAD_BID_STREAM}")
             }
             Route::SubmitBuilderPreferences => {
                 format!("{PATH_PROPOSER_API}{PATH_SUBMIT_BUILDER_PREFERENCES}")

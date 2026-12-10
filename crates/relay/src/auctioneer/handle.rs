@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use alloy_primitives::{B256, U256};
 use futures::{FutureExt, future::Shared};
 use helix_common::{
     FxDashMap, GetPayloadTrace,
@@ -86,12 +87,14 @@ impl AuctioneerHandle {
     pub fn get_execution_payload_bid(
         &self,
         params: GetExecutionPayloadBidParams,
+        last_sent: Option<(B256, U256)>,
     ) -> Result<oneshot::Receiver<GetExecutionPayloadBidResult>, ChannelFull> {
         let (tx, rx) = oneshot::channel();
         trace!("sending to auctioneer");
         self.auctioneer
             .try_send(Event::GetExecutionPayloadBid {
                 params,
+                last_sent,
                 res_tx: tx,
                 span: tracing::Span::current(),
             })

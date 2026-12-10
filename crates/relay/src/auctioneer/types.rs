@@ -595,6 +595,9 @@ pub enum Event {
     /// Gloas (ePBS) analogue of `GetHeader`.
     GetExecutionPayloadBid {
         params: GetExecutionPayloadBidParams,
+        /// The block hash and value of the bid a stream last sent. A top bid that still matches
+        /// it is `BidUnchanged`, answered without signing a bid.
+        last_sent: Option<(B256, U256)>,
         res_tx: oneshot::Sender<GetExecutionPayloadBidResult>,
         span: tracing::Span,
     },

@@ -63,7 +63,8 @@ pub(super) struct ValidatedHeaderRequest {
 
 impl<A: Api> ProposerApi<A> {
     /// `head_slot` and `duty` are the chain's head and the duty of the slot after it, as
-    /// the housekeeper last announced them.
+    /// the housekeeper last announced them. `gloas_bid` is set for a request answered with a
+    /// Gloas `ExecutionPayloadBid`. Without it, a Gloas slot has no bid to serve.
     pub(super) fn validate_header_request(
         &self,
         head_slot: Slot,
@@ -71,6 +72,7 @@ impl<A: Api> ProposerApi<A> {
         params: &GetHeaderParams,
         headers: &HeaderMap,
         terminating: &AtomicBool,
+        gloas_bid: bool,
     ) -> Result<ValidatedHeaderRequest, ProposerApiError> {
         if terminating.load(Ordering::Relaxed) || self.local_cache.kill_switch_enabled() {
             return Err(ProposerApiError::ServiceUnavailableError);
@@ -83,7 +85,7 @@ impl<A: Api> ProposerApi<A> {
             return Err(ProposerApiError::RequestWrongSlot { request_slot: params.slot, bid_slot });
         }
 
-        if self.chain_info.fork_at_slot(bid_slot.into()).gloas_enabled() {
+        if !gloas_bid && self.chain_info.fork_at_slot(bid_slot.into()).gloas_enabled() {
             return Err(ProposerApiError::NoBidPrepared);
         }
 
@@ -290,6 +292,7 @@ impl<A: Api> ProposerApi<A> {
                 &params,
                 &headers,
                 &terminating,
+                false,
             )?
         };
 

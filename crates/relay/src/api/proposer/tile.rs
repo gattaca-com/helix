@@ -185,6 +185,7 @@ impl<A: Api> ProposerApiTile<A> {
             &params,
             &request.headers,
             &self.terminating,
+            false,
         ) {
             Ok(validated) => validated,
             Err(error) => return self.respond_error(request.responder, error),

@@ -95,7 +95,7 @@ impl<A: Api> ProposerApi<A> {
             "validated getExecutionPayloadBid request"
         );
 
-        let Ok(rx) = proposer_api.auctioneer_handle.get_execution_payload_bid(params) else {
+        let Ok(rx) = proposer_api.auctioneer_handle.get_execution_payload_bid(params, None) else {
             return Err(ProposerApiError::InternalServerError);
         };
 

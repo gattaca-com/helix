@@ -1,3 +1,4 @@
+use alloy_primitives::{B256, U256};
 use helix_common::{ForkKey, api::proposer_api::GetExecutionPayloadBidParams};
 use tokio::sync::oneshot;
 use tracing::warn;
@@ -15,6 +16,7 @@ impl<B: BidAdjustor> Context<B> {
     pub(super) fn handle_get_execution_payload_bid(
         &self,
         params: GetExecutionPayloadBidParams,
+        last_sent: Option<(B256, U256)>,
         slot_data: &SlotData,
         res_tx: oneshot::Sender<GetExecutionPayloadBidResult>,
     ) {
@@ -28,10 +30,14 @@ impl<B: BidAdjustor> Context<B> {
                 .gloas_header(entry)
                 .and_then(|block_hash| self.gloas_payloads.get(&block_hash));
             let served = merged.unwrap_or(entry);
+            let trace = served.submission.bid_trace();
+            if last_sent == Some((trace.block_hash, trace.value)) {
+                return Err(ProposerApiError::BidUnchanged);
+            }
             let signed_bid = self.gloas_builder_identity.sign_bid(&served.bid, &self.chain_info)?;
             Ok(ServedGloasBid {
                 signed_bid,
-                trace: served.submission.bid_trace().clone(),
+                trace: trace.clone(),
                 block_number: served.submission.block_number(),
                 extra_data: served.submission.extra_data().to_vec(),
             })
