@@ -36,7 +36,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    SubmissionDataWithSpan,
+    SubmissionData,
     api::{FutureBidSubmissionResult, builder::error::BuilderApiError},
     auctioneer::{
         AuctioneerHandle, BlockMergeResponse, GloasBuilderIdentity,
@@ -129,7 +129,7 @@ pub struct Context<B: BidAdjustor> {
     pub slot_context: SlotContext,
     pub bid_adjustor: B,
     pub completed_dry_run: bool,
-    pub decoded: Arc<SharedVector<SubmissionDataWithSpan>>,
+    pub decoded: Arc<SharedVector<SubmissionData>>,
     pub future_results: Arc<SharedVector<FutureBidSubmissionResult>>,
     pub auctioneer_handle: AuctioneerHandle,
     pub sims: Simulators,
@@ -149,6 +149,9 @@ pub struct Context<B: BidAdjustor> {
     pub beacon_addrs: Vec<Option<SocketAddr>>,
     pub reveals: Vec<EnvelopeReveal>,
     pub seen_blocks: SeenBlocks,
+    /// Filled per submission; kept so a known builder's strings are not
+    /// reallocated for every bid.
+    pub builder_info_buf: BuilderInfo,
 }
 
 const EXPECTED_PAYLOADS_PER_SLOT: usize = 5000;
@@ -166,7 +169,7 @@ impl<B: BidAdjustor> Context<B> {
         bid_sorter: BidSorter,
         cache: LocalCache,
         bid_adjustor: B,
-        decoded: Arc<SharedVector<SubmissionDataWithSpan>>,
+        decoded: Arc<SharedVector<SubmissionData>>,
         future_results: Arc<SharedVector<FutureBidSubmissionResult>>,
         auctioneer_handle: AuctioneerHandle,
         alert_manager: Arc<AlertManager>,
@@ -242,11 +245,8 @@ impl<B: BidAdjustor> Context<B> {
             reveals: Vec::new(),
             beacon_client,
             seen_blocks: SeenBlocks::default(),
+            builder_info_buf: BuilderInfo::default(),
         }
-    }
-
-    pub fn builder_info(&self, builder: &BlsPublicKeyBytes) -> BuilderInfo {
-        self.cache.get_builder_info(builder).unwrap_or_else(|| self.unknown_builder_info.clone())
     }
 
     /// 1. Check whether we should demote the builder, this is processed even if the result comes

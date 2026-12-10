@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use silver_crypto_simd::kzg::CELLS_PER_EXT_BLOB;
 use ssz::{Decode, DecodeError};
 use ssz_derive::{Decode, Encode};
-use tracing::trace;
 
 use crate::{
     BidTrace, Blob, BlobsBundle, BlockMergingData, BlockValidationError, BlsPublicKeyBytes,
@@ -579,7 +578,6 @@ impl DehydratedBidSubmissionFulu {
                 } else {
                     let hash = tx_cache_key(&tx);
                     txs.insert(hash, tx.clone());
-                    trace!("Inserted tx into cache: index {}, hash {}", index, hash);
                 }
                 hydrated.push(tx);
             } else if let Some(cached_tx) = txs.get(&tx_ref) {

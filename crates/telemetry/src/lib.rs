@@ -47,7 +47,109 @@ versioned_telemetry!(DecodedSubmission, persist = "Helix.Submission.Decoded" =>
             pub payload_bytes: u32 = 0
         }
     }
+
+    /// Adds the client's send time and how the payload was encoded, compressed and
+    /// verified, all zero or the default when migrated from V2.
+    #[derive(Default)]
+    #[type_hash_lock(hash = 7621508949925775976)]
+    DecodedSubmissionV3 {
+        add {
+            /// When the client says it sent the submission, on its own clock; zero when
+            /// it did not say.
+            pub client_send_ns: Nanos = Nanos(0),
+            pub decompress_ns: Nanos = Nanos(0),
+            /// Signature verification, zero when it was skipped.
+            pub sigverify_ns: Nanos = Nanos(0),
+            pub decompressed_bytes: u32 = 0,
+            /// What the decoder reserved before decompressing: the payload's declared
+            /// size, or a guess when it declared none.
+            pub size_hint_bytes: u32 = 0,
+            pub compression: PayloadCompression = PayloadCompression::None,
+            pub encoding: PayloadEncoding = PayloadEncoding::Json,
+            pub _pad2: [u8; 6] = [0; 6]
+        }
+    }
 );
+
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    TypeHash,
+    ByteStable,
+    TelemetrySchema,
+)]
+#[byte_stable(crate = "::flux_versioned_types::byte_stable")]
+pub enum PayloadCompression {
+    #[default]
+    None = 0,
+    Gzip = 1,
+    Zstd = 2,
+}
+
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    TypeHash,
+    ByteStable,
+    TelemetrySchema,
+)]
+#[byte_stable(crate = "::flux_versioned_types::byte_stable")]
+pub enum PayloadEncoding {
+    #[default]
+    Json = 0,
+    Ssz = 1,
+}
+
+versioned_telemetry!(SubmissionRejected, persist = "Helix.Submission.Rejected" =>
+    /// A submission refused before simulation, whichever tile refused it.
+    #[derive(Default)]
+    #[type_hash_lock(hash = 4705232786724572320)]
+    SubmissionRejectedV1 {
+        pub submission_id: Uuid,
+        /// The connection's registered builder for a decode failure, zero when unknown.
+        pub builder_pubkey: BlsPublicKeyBytes,
+        /// The error's category, as in `submission_rejects_total`.
+        pub reason: ArrayStr<32>,
+        pub stage: RejectStage,
+        pub _pad: [u8; 7],
+    }
+);
+
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    TypeHash,
+    ByteStable,
+    TelemetrySchema,
+)]
+#[byte_stable(crate = "::flux_versioned_types::byte_stable")]
+pub enum RejectStage {
+    #[default]
+    Decode = 0,
+    Validation = 1,
+    Hydration = 2,
+}
 
 versioned_telemetry!(MergedBlockMsg, persist = "Helix.BlockMerge.Merged" =>
     /// BlockMergingTile → Auctioneer: position in `SharedVector<BlockMergeResponse>`.
@@ -65,6 +167,65 @@ versioned_telemetry!(BidUpdate, persist = "Helix.Bid.Live" =>
         pub block_hash: B256,
     }
 );
+
+versioned_telemetry!(SubmissionHandled, persist = "Helix.Submission.Handled" =>
+    /// The auctioneer's handling of one decoded submission, on the relay's clock. Joins
+    /// `DecodedSubmission` on `submission_id`. A stage the submission did not reach is zero.
+    #[derive(Default)]
+    #[type_hash_lock(hash = 1186600265216145219)]
+    SubmissionHandledV1 {
+        pub submission_id: Uuid,
+        pub block_hash: B256,
+        /// When the auctioneer took the submission off its queue.
+        pub loop_ns: Nanos,
+        pub validated_ns: Nanos,
+        /// Sorted, or compared with the top bid when not optimistic. A top bid update it
+        /// caused is out by then.
+        pub sorted_ns: Nanos,
+        /// Zero for a submission that arrived in full.
+        pub hydrated_ns: Nanos,
+        /// The auctioneer handed the optimistic response to the listener or the HTTP
+        /// future, which sends it.
+        pub responded_ns: Nanos,
+        /// Handling ended, whatever the outcome.
+        pub finished_ns: Nanos,
+        pub tx_cache_hits: u32,
+        pub blob_cache_hits: u32,
+        pub outcome: SubmissionOutcome,
+        pub is_optimistic: bool,
+        /// Optimistic: became the top bid. Otherwise: beat the top bid before simulation.
+        pub is_top_bid: bool,
+        pub is_trusted_claim: bool,
+        pub _pad: [u8; 4],
+    }
+);
+
+/// Where the auctioneer's handling of a submission ended.
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    TypeHash,
+    ByteStable,
+    TelemetrySchema,
+)]
+#[byte_stable(crate = "::flux_versioned_types::byte_stable")]
+pub enum SubmissionOutcome {
+    #[default]
+    Handled = 0,
+    ValidationFailed = 1,
+    /// `hydrated_ns` is set when the payload's length check after hydration failed.
+    HydrationFailed = 2,
+    /// Arrived outside sorting: no proposer duty yet, the wrong slot, or a payload being
+    /// delivered.
+    NotSorting = 3,
+}
 
 versioned_telemetry!(SlotMsg, persist = "Helix.System.Slot" =>
     /// HousekeeperTile → all consumers: position in `SharedVector<SlotUpdate>`.

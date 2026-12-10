@@ -22,7 +22,7 @@ use std::{
 
 use alloy_primitives::B256;
 pub use builder_identity::GloasBuilderIdentity;
-use flux::{spine::SpineProducers as _, tile::Tile};
+use flux::{spine::SpineProducers as _, tile::Tile, timing::Nanos};
 use flux_profiler::timed;
 use flux_utils::SharedVector;
 pub use handle::{AuctioneerHandle, GetPayloadKind};
@@ -34,10 +34,10 @@ use helix_common::{
     chain_info::ChainInfo,
     local_cache::LocalCache,
     metrics::{
-        MERGE_SIM, STATE_TRANSITION_COUNT, STATE_TRANSITION_LATENCY, WORKER_QUEUE_LEN, WORKER_UTIL,
+        Histogram, IntCounter, MERGE_SIM, STATE_TRANSITION_COUNT, STATE_TRANSITION_LATENCY,
+        SUB_STEP_DECODED_LOOP, SUB_STEP_RECV_LOOP, WORKER_QUEUE_LEN, WORKER_UTIL,
     },
     record_submission_step_ns,
-    utils::utcnow_ns,
 };
 use helix_database::handle::DbHandle;
 use helix_operator::OperatorPubSub;
@@ -50,14 +50,17 @@ pub use types::{
 };
 
 use crate::{
-    HelixSpine, SubmissionDataWithSpan,
+    HelixSpine,
     api::{FutureBidSubmissionResult, builder::error::BuilderApiError, proposer::ProposerApiError},
     auctioneer::{context::merged_validation_request, types::PendingPayload},
     housekeeper::SlotUpdate,
     simulator::{SimDone, SimResult, Simulators, sim_finish_events},
     spine::{
         HelixSpineProducers,
-        messages::{DecodedSubmission, MergedBlockMsg, SimUpdate, SlotMsg},
+        messages::{
+            DecodedSubmission, MergedBlockMsg, SimUpdate, SlotMsg, SubmissionHandled,
+            SubmissionOutcome,
+        },
     },
 };
 pub use crate::{
@@ -91,7 +94,7 @@ impl<B: BidAdjustor> Auctioneer<B> {
         event_rx: crossbeam_channel::Receiver<Event>,
         id: usize,
         future_results: Arc<SharedVector<FutureBidSubmissionResult>>,
-        decoded: Arc<SharedVector<SubmissionDataWithSpan>>,
+        decoded: Arc<SharedVector<SubmissionData>>,
         auctioneer_handle: AuctioneerHandle,
         sims: Simulators,
         block_merging_enabled: Arc<AtomicBool>,
@@ -286,12 +289,16 @@ impl State {
         let step_dur = start.elapsed();
         tel.loop_worked += step_dur;
 
-        let task_name = format!("{start_state}+{event_tag}->{end_state}");
-
-        STATE_TRANSITION_COUNT.with_label_values(&[&task_name]).inc();
-        STATE_TRANSITION_LATENCY
-            .with_label_values(&[&task_name])
-            .observe(step_dur.as_nanos() as f64 / 1000.);
+        let (count, latency) =
+            tel.transitions.entry((start_state, event_tag, end_state)).or_insert_with(|| {
+                let name = format!("{start_state}+{event_tag}->{end_state}");
+                (
+                    STATE_TRANSITION_COUNT.with_label_values(&[&name]),
+                    STATE_TRANSITION_LATENCY.with_label_values(&[&name]),
+                )
+            });
+        count.inc();
+        latency.observe(step_dur.as_nanos() as f64 / 1000.);
     }
 
     #[timed]
@@ -431,18 +438,12 @@ impl State {
 
             // submission
             (State::Sorting(slot_data), Event::Submission { submission_data }) => {
-                let loop_ns = utcnow_ns();
-                let trace = &submission_data.submission_data.trace;
-                record_submission_step_ns("recv_loop", trace.receive_ns.0, loop_ns);
-                record_submission_step_ns("decoded_loop", trace.decoded_ns.0, loop_ns);
+                let loop_ns = Nanos::now();
+                ctx.handle_submission(&submission_data, slot_data, loop_ns, producers);
 
-                let _guard = submission_data.span.enter();
-                trace!("received in auctioneer");
-
-                ctx.handle_submission(&submission_data.submission_data, slot_data, producers);
-
-                trace!("finished processing");
-                drop(_guard);
+                let trace = &submission_data.trace;
+                record_submission_step_ns(&SUB_STEP_RECV_LOOP, trace.receive_ns.0, loop_ns.0);
+                record_submission_step_ns(&SUB_STEP_DECODED_LOOP, trace.decoded_ns.0, loop_ns.0);
 
                 if let Some(state) = Self::maybe_start_broacasting(ctx, slot_data) {
                     *self = state;
@@ -579,16 +580,25 @@ impl State {
 
             // late submission
             (State::Broadcasting { slot_data, .. }, Event::Submission { submission_data, .. }) => {
+                let loop_ns = Nanos::now();
                 send_submission_result(
                     producers,
                     &ctx.future_results,
-                    submission_data.submission_data.submission_id,
-                    submission_data.submission_data.submission_ref,
+                    submission_data.submission_id,
+                    submission_data.submission_ref,
                     Err(BuilderApiError::DeliveringPayload {
-                        bid_slot: submission_data.submission_data.bid_slot(),
+                        bid_slot: submission_data.bid_slot(),
                         delivering: slot_data.bid_slot.as_u64(),
                     }),
                 );
+                producers.produce(SubmissionHandled {
+                    submission_id: submission_data.submission_id,
+                    block_hash: *submission_data.block_hash(),
+                    loop_ns,
+                    finished_ns: Nanos::now(),
+                    outcome: SubmissionOutcome::NotSorting,
+                    ..Default::default()
+                });
             }
 
             // late get_header
@@ -637,29 +647,38 @@ impl State {
 
             // submission unregistered
             (State::Slot { bid_slot, .. }, Event::Submission { submission_data, .. }) => {
-                if submission_data.submission_data.bid_slot() == bid_slot.as_u64() {
+                let loop_ns = Nanos::now();
+                if submission_data.bid_slot() == bid_slot.as_u64() {
                     // either not registered or waiting for full data from housekepper
                     send_submission_result(
                         producers,
                         &ctx.future_results,
-                        submission_data.submission_data.submission_id,
-                        submission_data.submission_data.submission_ref,
+                        submission_data.submission_id,
+                        submission_data.submission_ref,
                         Err(BuilderApiError::ProposerDutyNotFound),
                     );
                 } else {
                     send_submission_result(
                         producers,
                         &ctx.future_results,
-                        submission_data.submission_data.submission_id,
-                        submission_data.submission_data.submission_ref,
+                        submission_data.submission_id,
+                        submission_data.submission_ref,
                         Err(BuilderApiError::BidValidation(
                             helix_types::BlockValidationError::SubmissionForWrongSlot {
                                 expected: *bid_slot,
-                                got: submission_data.submission_data.bid_slot().into(),
+                                got: submission_data.bid_slot().into(),
                             },
                         )),
                     );
                 }
+                producers.produce(SubmissionHandled {
+                    submission_id: submission_data.submission_id,
+                    block_hash: *submission_data.block_hash(),
+                    loop_ns,
+                    finished_ns: Nanos::now(),
+                    outcome: SubmissionOutcome::NotSorting,
+                    ..Default::default()
+                });
             }
 
             // get_header not sorting
@@ -857,6 +876,9 @@ pub struct Telemetry {
     /// Count of every event handled this slot, keyed by `Event::as_str()`.
     /// Sums to the total number of events the state machine processed.
     event_counts: FxHashMap<&'static str, u32>,
+    /// Per `(start state, event, end state)`, so a step does not format and
+    /// look up its label.
+    transitions: FxHashMap<(&'static str, &'static str, &'static str), (IntCounter, Histogram)>,
 }
 
 impl Telemetry {
@@ -871,6 +893,7 @@ impl Telemetry {
             loop_start: Instant::now(),
             loop_worked: Duration::ZERO,
             event_counts: FxHashMap::default(),
+            transitions: FxHashMap::default(),
         }
     }
 

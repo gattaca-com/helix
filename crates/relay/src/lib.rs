@@ -38,10 +38,10 @@ pub use crate::{
     },
     auctioneer::{
         Auctioneer, AuctioneerHandle, BidSorter, Context, Event, GloasBuilderIdentity,
-        InternalBidSubmissionHeader, PayloadEntry, SimulatorClient, SlotData, SubmissionPayload,
-        SubmissionRef, SubmissionRefKind, ValidationRequest,
+        InternalBidSubmissionHeader, PayloadEntry, SimulatorClient, SlotData, SubmissionData,
+        SubmissionPayload, SubmissionRef, SubmissionRefKind, ValidationRequest,
     },
-    bid_decoder::{DecoderTile, Lane, SubmissionDataWithSpan},
+    bid_decoder::{DecoderTile, Lane},
     block_merging::BlockMergingTile,
     gossip::{BroadcastPayloadParams, GossipToken, GossipedMessage, GrpcGossiperClientManager},
     housekeeper::{HousekeeperTile, SlotUpdate},

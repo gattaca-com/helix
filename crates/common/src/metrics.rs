@@ -12,13 +12,13 @@ use axum::{
 use eyre::bail;
 use lazy_static::lazy_static;
 use prometheus::{
-    Encoder, Gauge, GaugeVec, Histogram, HistogramTimer, HistogramVec, IntCounter, IntCounterVec,
-    IntGauge, Opts, Registry, TextEncoder, exponential_buckets, linear_buckets,
-    register_gauge_vec_with_registry, register_gauge_with_registry,
-    register_histogram_vec_with_registry, register_histogram_with_registry,
-    register_int_counter_vec_with_registry, register_int_counter_with_registry,
-    register_int_gauge_with_registry,
+    Encoder, Gauge, GaugeVec, HistogramTimer, HistogramVec, IntCounterVec, IntGauge, Opts,
+    Registry, TextEncoder, exponential_buckets, linear_buckets, register_gauge_vec_with_registry,
+    register_gauge_with_registry, register_histogram_vec_with_registry,
+    register_histogram_with_registry, register_int_counter_vec_with_registry,
+    register_int_counter_with_registry, register_int_gauge_with_registry,
 };
+pub use prometheus::{Histogram, IntCounter};
 use tokio::net::TcpListener;
 use tracing::{error, info};
 
@@ -491,6 +491,23 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref SUB_STEP_START_HANDLER: Histogram = SUB_TRACE_LATENCY.with_label_values(&["start_handler"]);
+    pub static ref SUB_STEP_RECV_WORKER: Histogram = SUB_TRACE_LATENCY.with_label_values(&["recv_worker"]);
+    pub static ref SUB_STEP_RECV_DECODED: Histogram = SUB_TRACE_LATENCY.with_label_values(&["recv_decoded"]);
+    pub static ref SUB_STEP_SIGNATURE: Histogram = SUB_TRACE_LATENCY.with_label_values(&["signature"]);
+    pub static ref SUB_STEP_RECV_LOOP: Histogram = SUB_TRACE_LATENCY.with_label_values(&["recv_loop"]);
+    pub static ref SUB_STEP_DECODED_LOOP: Histogram = SUB_TRACE_LATENCY.with_label_values(&["decoded_loop"]);
+    pub static ref SUB_STEP_VALIDATED: Histogram = SUB_TRACE_LATENCY.with_label_values(&["validated"]);
+    pub static ref SUB_STEP_HYDRATION: Histogram = SUB_TRACE_LATENCY.with_label_values(&["hydration"]);
+    pub static ref SUB_STEP_RECV_TOP_BID: Histogram = SUB_TRACE_LATENCY.with_label_values(&["recv_top_bid"]);
+    pub static ref SUB_STEP_READ_BODY_TOP_BID: Histogram = SUB_TRACE_LATENCY.with_label_values(&["read_body_top_bid"]);
+    pub static ref SUB_STEP_DECODE_TOP_BID: Histogram = SUB_TRACE_LATENCY.with_label_values(&["decode_top_bid"]);
+    pub static ref SUB_STEP_RECV_TOP_BID_SLOW: Histogram = SUB_TRACE_LATENCY.with_label_values(&["recv_top_bid_slow"]);
+    pub static ref SUB_STEP_READ_BODY_TOP_BID_SLOW: Histogram = SUB_TRACE_LATENCY.with_label_values(&["read_body_top_bid_slow"]);
+    pub static ref SUB_STEP_DECODE_TOP_BID_SLOW: Histogram = SUB_TRACE_LATENCY.with_label_values(&["decode_top_bid_slow"]);
+    pub static ref SUB_STEP_SIMULATION: Histogram = SUB_TRACE_LATENCY.with_label_values(&["simulation"]);
+    pub static ref SUB_STEP_MERGE_SIMULATION: Histogram = SUB_TRACE_LATENCY.with_label_values(&["merge_simulation"]);
+
     pub static ref SUB_CLIENT_TO_SERVER_LATENCY: HistogramVec = register_histogram_vec_with_registry!(
         "submission_client_to_server_latency_us",
         "Latency of submission requests getting from client to server",
@@ -761,6 +778,12 @@ lazy_static! {
         &RELAY_METRICS_REGISTRY
     )
     .unwrap();
+
+    pub static ref HYDRATION_TX_CACHE_HITS: IntCounter =
+        HYDRATION_CACHE_HITS.with_label_values(&["transaction"]);
+
+    pub static ref HYDRATION_BLOB_CACHE_HITS: IntCounter =
+        HYDRATION_CACHE_HITS.with_label_values(&["blob"]);
 
     pub static ref STATE_TRANSITION_LATENCY: HistogramVec = register_histogram_vec_with_registry!(
         "state_transition_latency_us",
