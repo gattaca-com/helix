@@ -7,7 +7,7 @@ use helix_common::{
     self, BuilderInfo, SubmissionTrace,
     bid_submission::OptimisticVersion,
     metrics::{BID_ADJUSTMENT_LATENCY, HYDRATION_CACHE_HITS, SUBMISSION_REJECTS},
-    record_submission_step,
+    record_submission_step, record_submission_step_ns,
 };
 use helix_types::{ForkName, SignedBidSubmission, Submission};
 use tracing::{error, trace};
@@ -33,6 +33,7 @@ impl<B: BidAdjustor> Context<B> {
         &mut self,
         submission_data: &SubmissionData,
         slot_data: &SlotData,
+        loop_ns: u64,
         producers: &mut HelixSpineProducers,
     ) {
         let submission_ref = submission_data.submission_ref;
@@ -107,6 +108,11 @@ impl<B: BidAdjustor> Context<B> {
                 slot_data,
             ) {
             let is_top_bid = self.bid_sorter.sort(bid, &mut trace, true, producers);
+            // Same stamps as `recv_loop` and `decoded_loop`, for the optimistic
+            // submissions only. Recorded after the sort so the top bid update
+            // does not wait on it.
+            record_submission_step_ns("recv_loop_optimistic", trace.receive_ns.0, loop_ns);
+            record_submission_step_ns("decoded_loop_optimistic", trace.decoded_ns.0, loop_ns);
             (OptimisticVersion::V1, is_top_bid)
         } else {
             let beats_top_bid = self
