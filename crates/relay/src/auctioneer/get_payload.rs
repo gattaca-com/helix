@@ -49,7 +49,8 @@ impl<B: BidAdjustor> Context<B> {
         slot_data: &SlotData,
         bid: PayloadBidData,
     ) -> Option<B256> {
-        let (res, maybe_block_hash) = match self.get_payload(blinded, local, trace, slot_data) {
+        let (res, maybe_block_hash) = match self.get_payload(blinded, local, trace, slot_data, &bid)
+        {
             Ok((to_proposer, to_publish, trace)) => {
                 let block_hash = to_proposer.data.execution_payload.block_hash;
                 (
@@ -100,6 +101,7 @@ impl<B: BidAdjustor> Context<B> {
         local: PayloadAndBlobs,
         mut trace: GetPayloadTrace,
         slot_data: &SlotData,
+        bid: &PayloadBidData,
     ) -> Result<(GetPayloadResponse, VersionedSignedProposal, GetPayloadTrace), ProposerApiError>
     {
         self.validate_proposal_coordinate(&blinded, slot_data)?;
@@ -109,7 +111,7 @@ impl<B: BidAdjustor> Context<B> {
             return Err(ProposerApiError::UnsupportedBeaconChainVersion);
         }
 
-        let (to_proposer, to_publish) = self.unblind(blinded, local, slot_data)?;
+        let (to_proposer, to_publish) = self.unblind(blinded, local, slot_data, bid)?;
         Ok((to_proposer, to_publish, trace))
     }
 
@@ -151,6 +153,7 @@ impl<B: BidAdjustor> Context<B> {
         blinded: SignedBlindedBeaconBlock,
         local: PayloadAndBlobs,
         slot_data: &SlotData,
+        bid: &PayloadBidData,
     ) -> Result<(GetPayloadResponse, VersionedSignedProposal), ProposerApiError> {
         match blinded {
             SignedBlindedBeaconBlock::Altair(_) |
@@ -185,6 +188,10 @@ impl<B: BidAdjustor> Context<B> {
 
                 if !local_kzg_commitments.iter().eq(body.blob_kzg_commitments.iter().map(|p| p.0)) {
                     return Err(ProposerApiError::BlobKzgCommitmentsMismatch);
+                }
+
+                if body.execution_requests != *bid.execution_requests {
+                    return Err(ProposerApiError::ExecutionRequestsMismatch);
                 }
 
                 // unblind
