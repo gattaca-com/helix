@@ -70,6 +70,7 @@ pub struct ValidationRequest {
     pub priority: SimPriority,
     pub is_top_bid: bool,
     pub is_optimistic: bool,
+    pub is_trusted_claim: bool,
     pub apply_blacklist: bool,
     pub registered_gas_limit: u64,
     pub parent_beacon_block_root: B256,
@@ -284,7 +285,11 @@ impl Simulators {
                 SimulatorsEvent::TaskDone { id, error, result, elapsed } => {
                     self.on_task_response(id, error, elapsed, started);
                     if let SimResult::Validate((_, Some(inner))) = result.as_ref() {
-                        self.on_block_simulated(inner.block_hash, &inner.result);
+                        self.on_block_simulated(
+                            inner.block_hash,
+                            inner.submission_id,
+                            &inner.result,
+                        );
                     }
                     return Some(SimDone {
                         result: *result,
@@ -343,7 +348,7 @@ impl Simulators {
         // Taken and put back so the map keeps its capacity across slots.
         let mut seen_blocks = std::mem::take(&mut self.seen_blocks);
         for (_, seen) in seen_blocks.drain() {
-            if let SeenBlock::InFlight(waiting) = seen {
+            if let SeenBlock::InFlight(_, waiting) = seen {
                 for req in waiting {
                     self.answer_dropped(&req);
                 }
@@ -356,8 +361,15 @@ impl Simulators {
     fn on_block_simulated(
         &mut self,
         block_hash: B256,
+        submission_id: Uuid,
         result: &Result<SubmissionTrace, BlockSimError>,
     ) {
+        let Some(SeenBlock::InFlight(owner, _)) = self.seen_blocks.get(&block_hash) else {
+            return;
+        };
+        if *owner != submission_id {
+            return;
+        }
         let outcome = || result.as_ref().map(|_| ()).map_err(Clone::clone);
         // A non-demotable failure says nothing about the block, so a resubmission simulates again.
         let prev = if result.as_ref().is_err_and(|err| !err.is_demotable()) {
@@ -365,7 +377,7 @@ impl Simulators {
         } else {
             self.seen_blocks.insert(block_hash, SeenBlock::Done(outcome()))
         };
-        let Some(SeenBlock::InFlight(waiting)) = prev else {
+        let Some(SeenBlock::InFlight(_, waiting)) = prev else {
             return;
         };
         for req in waiting {
@@ -376,7 +388,7 @@ impl Simulators {
     /// Answers a resubmission of an already simulated block with that block's result. It is
     /// sorted under its own version, as if it had been simulated itself.
     fn answer_cached(&mut self, req: ValidationRequest, result: Result<(), BlockSimError>) {
-        if req.is_optimistic {
+        if req.is_optimistic && result.is_ok() {
             return;
         }
 
@@ -463,12 +475,11 @@ impl Simulators {
 
         self.local_telemetry.sims_reqs += 1;
 
-        match self.seen_blocks.get_mut(req.submission.block_hash()) {
-            Some(SeenBlock::InFlight(waiting)) => {
+        let seen = self.seen_blocks.get_mut(req.submission.block_hash());
+        match seen.filter(|_| req.is_trusted_claim) {
+            Some(SeenBlock::InFlight(_, waiting)) => {
                 self.local_telemetry.duplicate_skipped += 1;
-                if !req.is_optimistic {
-                    waiting.push(req);
-                }
+                waiting.push(req);
                 return None;
             }
             Some(SeenBlock::Done(result)) => {
@@ -581,7 +592,11 @@ impl Simulators {
     /// block hash is zero (completion skips those too, keeping the pair).
     fn spawn_sim(&mut self, id: usize, req: ValidationRequest) -> Option<SimStarted> {
         let block_hash = *req.submission.block_hash();
-        self.seen_blocks.entry(block_hash).or_insert_with(|| SeenBlock::InFlight(Vec::new()));
+        if req.is_trusted_claim {
+            self.seen_blocks
+                .entry(block_hash)
+                .or_insert_with(|| SeenBlock::InFlight(req.submission_id, Vec::new()));
+        }
 
         let sim = &mut self.simulators[id];
         let fork = req.submission.fork_name();
@@ -1007,8 +1022,7 @@ enum SimulatorsEvent {
 }
 
 enum SeenBlock {
-    /// Non-optimistic resubmissions waiting on the first simulation of the block.
-    InFlight(Vec<ValidationRequest>),
+    InFlight(Uuid, Vec<ValidationRequest>),
     Done(Result<(), BlockSimError>),
 }
 
