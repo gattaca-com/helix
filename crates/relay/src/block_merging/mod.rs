@@ -247,20 +247,6 @@ fn resolve_blobs_bundle(
     Some(bundle)
 }
 
-/// This submission's own blob sidecars, keyed by KZG versioned hash — cached so a later
-/// merged block can re-attach one if it appended a blob tx originating from this submission.
-fn submission_blob_sidecars(
-    bundle: &BlobsBundle,
-) -> impl Iterator<Item = (B256, BlobWithMetadata)> + '_ {
-    bundle.iter_blobs().map(|(blob, commitment, proofs)| {
-        (calculate_versioned_hash(*commitment), BlobWithMetadata {
-            commitment: *commitment,
-            proofs: proofs.to_vec(),
-            blob: blob.clone(),
-        })
-    })
-}
-
 fn calculate_versioned_hash(commitment: Bytes48) -> B256 {
     KzgCommitment(*commitment).calculate_versioned_hash()
 }
