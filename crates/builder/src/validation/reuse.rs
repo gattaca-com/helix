@@ -192,6 +192,7 @@ impl Session {
                     TxKind::Create => None,
                 },
                 builder_payment: au256(after.saturating_sub(before)),
+                builder_spend: au256(before.saturating_sub(after)),
             });
         }
         metrics::sim_tx_reuse(hits, receipts.len() - hits);

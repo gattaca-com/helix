@@ -71,7 +71,8 @@ async fn a_valid_submission_is_accepted() {
 
 /// One block covers every shape: a creation (no recipient), a tip-only
 /// payment, a direct transfer to the coinbase, and the builder's own payout,
-/// where the coinbase spends and its payment saturates to zero.
+/// where the coinbase spends the payout and its gas, and its payment saturates
+/// to zero.
 #[tokio::test]
 async fn a_valid_submission_reports_each_transaction() {
     let fixture = Fixture::new().await;
@@ -110,6 +111,7 @@ async fn a_valid_submission_reports_each_transaction() {
 
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let response = SszValidationResponse::from_ssz_bytes(&body).unwrap();
+    let base_fee = built.payload.payload_inner.payload_inner.base_fee_per_gas;
     assert_eq!(response.txs, vec![
         TxDetail {
             hash: hashes[0],
@@ -117,6 +119,7 @@ async fn a_valid_submission_reports_each_transaction() {
             nonce: 0,
             to: None,
             builder_payment: U256::ZERO,
+            builder_spend: U256::ZERO,
         },
         TxDetail {
             hash: hashes[1],
@@ -124,6 +127,7 @@ async fn a_valid_submission_reports_each_transaction() {
             nonce: 1,
             to: Some(recipient),
             builder_payment: U256::from(21_000 * 2 * GWEI),
+            builder_spend: U256::ZERO,
         },
         TxDetail {
             hash: hashes[2],
@@ -131,6 +135,7 @@ async fn a_valid_submission_reports_each_transaction() {
             nonce: 0,
             to: Some(coinbase),
             builder_payment: U256::from(3 * GWEI),
+            builder_spend: U256::ZERO,
         },
         TxDetail {
             hash: hashes[3],
@@ -138,6 +143,7 @@ async fn a_valid_submission_reports_each_transaction() {
             nonce: 0,
             to: Some(fixture.proposer),
             builder_payment: U256::ZERO,
+            builder_spend: U256::from(ETH / 2) + U256::from(21_000) * base_fee,
         },
     ]);
 }
