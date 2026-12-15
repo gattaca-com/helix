@@ -846,6 +846,7 @@ mod tests {
             priority: SimPriority::Top,
             is_top_bid: true,
             is_optimistic: false,
+            is_trusted_claim: true,
             apply_blacklist: false,
             registered_gas_limit: 0,
             parent_beacon_block_root: B256::ZERO,

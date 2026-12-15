@@ -159,6 +159,26 @@ impl<B: BidAdjustor> Context<B> {
             );
         }
 
+        let (mut submission, mut maybe_tx_root) = (submission, maybe_tx_root);
+        match &mut submission {
+            SignedBidSubmission::Gloas(new) => {
+                if let Some(stored) = self.gloas_payloads.get_for_reveal(&bid.block_hash) &&
+                    stored.submission.bid_trace().builder_pubkey == bid.builder_pubkey
+                {
+                    *new = stored.submission.clone();
+                    maybe_tx_root = None;
+                }
+            }
+            SignedBidSubmission::Fulu(new) => {
+                if let Some(PayloadEntry::Submission(stored)) = self.payloads.get(&bid.block_hash) &&
+                    stored.signed_bid_submission.bid_trace().builder_pubkey == bid.builder_pubkey
+                {
+                    *new = stored.signed_bid_submission.clone();
+                    maybe_tx_root = stored.tx_root;
+                }
+            }
+        }
+
         // The fmt layer formats span fields when they are recorded, so this
         // waits until the top bid and the builder's response are out.
         let span = tracing::Span::current();
@@ -176,6 +196,7 @@ impl<B: BidAdjustor> Context<B> {
             submission_id,
             is_top_bid,
             is_optimistic,
+            is_trusted_claim,
             apply_blacklist: slot_data.registration_data.entry.preferences.filtering.is_regional(),
             registered_gas_limit: slot_data.registration_data.entry.registration.message.gas_limit,
             parent_beacon_block_root: payload_attributes.parent_root(),
