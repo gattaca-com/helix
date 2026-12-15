@@ -119,6 +119,14 @@ versioned_telemetry!(SimFinished, persist = "Helix.Sim.Finished" =>
         pub error: SimError,
         pub _pad: [u8; 6],
     }
+
+    #[derive(Default)]
+    #[type_hash_lock(hash = 15537272463480993970)]
+    SimFinishedV2 {
+        add {
+            pub total_spend: U256 = U256::ZERO
+        }
+    }
 );
 
 versioned_telemetry!(SimPreviousSlotDrops, persist = "Helix.Sim.PreviousSlotDrops" =>

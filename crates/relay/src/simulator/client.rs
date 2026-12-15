@@ -4,7 +4,6 @@ use helix_common::{
 };
 use helix_types::ForkName;
 use serde_json::Value;
-use ssz::Decode;
 use tracing::error;
 
 pub(super) const SYNC_REQUEST: &[u8] =
@@ -114,7 +113,7 @@ impl SimulatorClient {
         if body.is_empty() {
             return Vec::new();
         }
-        SszValidationResponse::from_ssz_bytes(body).map(|r| r.txs).unwrap_or_else(|err| {
+        SszValidationResponse::decode_any(body).map(|r| r.txs).unwrap_or_else(|err| {
             error!(?err, "corrupt ssz validation response");
             Vec::new()
         })

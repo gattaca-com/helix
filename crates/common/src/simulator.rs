@@ -4,7 +4,7 @@ use helix_types::{
     BidTrace, BlobsBundle, BlsSignatureBytes, ExecutionPayload, ExecutionRequests, ForkName,
     SignedBidSubmissionFulu,
 };
-use ssz::Encode as _;
+use ssz::{Decode as _, Encode as _};
 use ssz_derive::{Decode, Encode};
 use thiserror::Error;
 
@@ -327,6 +327,9 @@ pub struct TxDetail {
     /// value it moved to the coinbase. Zero when the coinbase spent more than it
     /// received, as in the builder's own payout.
     pub builder_payment: U256,
+    /// Coinbase balance fall across this transaction, as in the builder's own
+    /// payout or refunds. At most one of this and `builder_payment` is non-zero.
+    pub builder_spend: U256,
 }
 
 /// Body of a `200` from the ethrex validator's `/validate` and
@@ -334,6 +337,48 @@ pub struct TxDetail {
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct SszValidationResponse {
     pub txs: Vec<TxDetail>,
+}
+
+impl SszValidationResponse {
+    /// Also reads the body of a validator that predates `builder_spend`, whose
+    /// spends read as zero, so the relay can be upgraded before its validators.
+    pub fn decode_any(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
+        Self::from_ssz_bytes(bytes).or_else(|err| {
+            SszValidationResponseV1::from_ssz_bytes(bytes).map(Self::from).map_err(|_| err)
+        })
+    }
+}
+
+#[derive(Encode, Decode)]
+struct TxDetailV1 {
+    hash: B256,
+    sender: Address,
+    nonce: u64,
+    to: Option<Address>,
+    builder_payment: U256,
+}
+
+#[derive(Encode, Decode)]
+struct SszValidationResponseV1 {
+    txs: Vec<TxDetailV1>,
+}
+
+impl From<SszValidationResponseV1> for SszValidationResponse {
+    fn from(v1: SszValidationResponseV1) -> Self {
+        let txs = v1
+            .txs
+            .into_iter()
+            .map(|tx| TxDetail {
+                hash: tx.hash,
+                sender: tx.sender,
+                nonce: tx.nonce,
+                to: tx.to,
+                builder_payment: tx.builder_payment,
+                builder_spend: U256::ZERO,
+            })
+            .collect();
+        Self { txs }
+    }
 }
 
 /// JSON-RPC params of a block validation. Borrows from the submission, so building
@@ -396,6 +441,52 @@ mod tests {
 
     use super::*;
     use crate::api::builder_api::InclusionListTxWithMetadata;
+
+    #[test]
+    fn validation_responses_decode_with_and_without_spends() {
+        let v1 = SszValidationResponseV1 {
+            txs: vec![
+                TxDetailV1 {
+                    hash: B256::repeat_byte(1),
+                    sender: Address::repeat_byte(2),
+                    nonce: 3,
+                    to: Some(Address::repeat_byte(4)),
+                    builder_payment: U256::from(5),
+                },
+                TxDetailV1 {
+                    hash: B256::repeat_byte(6),
+                    sender: Address::repeat_byte(7),
+                    nonce: 8,
+                    to: None,
+                    builder_payment: U256::ZERO,
+                },
+            ],
+        };
+        let mut expected = SszValidationResponse {
+            txs: vec![
+                TxDetail {
+                    hash: B256::repeat_byte(1),
+                    sender: Address::repeat_byte(2),
+                    nonce: 3,
+                    to: Some(Address::repeat_byte(4)),
+                    builder_payment: U256::from(5),
+                    builder_spend: U256::ZERO,
+                },
+                TxDetail {
+                    hash: B256::repeat_byte(6),
+                    sender: Address::repeat_byte(7),
+                    nonce: 8,
+                    to: None,
+                    builder_payment: U256::ZERO,
+                    builder_spend: U256::ZERO,
+                },
+            ],
+        };
+        assert_eq!(SszValidationResponse::decode_any(&v1.as_ssz_bytes()).unwrap(), expected);
+
+        expected.txs[1].builder_spend = U256::from(9);
+        assert_eq!(SszValidationResponse::decode_any(&expected.as_ssz_bytes()).unwrap(), expected);
+    }
 
     /// Simulators decode the borrowed requests as the derived owned ones, so the two must
     /// encode to the same bytes.

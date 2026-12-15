@@ -519,6 +519,7 @@ impl BlockValidator {
                     TxKind::Create => None,
                 },
                 builder_payment: au256(after.saturating_sub(balance)),
+                builder_spend: au256(balance.saturating_sub(after)),
             });
             balance = after;
             if let Some(stream) = stream.as_deref_mut() {

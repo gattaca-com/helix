@@ -1207,6 +1207,9 @@ pub(crate) fn sim_finish_events<'a>(
             total_payment: txs
                 .iter()
                 .fold(U256::ZERO, |acc, tx| acc.saturating_add(tx.builder_payment)),
+            total_spend: txs
+                .iter()
+                .fold(U256::ZERO, |acc, tx| acc.saturating_add(tx.builder_spend)),
             elapsed_us: elapsed.as_micros() as u64,
             retried,
             ..Default::default()
