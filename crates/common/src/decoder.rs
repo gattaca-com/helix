@@ -14,11 +14,11 @@ use helix_types::{
     DehydratedBidSubmissionFuluWithAdjustments,
     DehydratedBidSubmissionFuluWithAdjustmentsAndMergingData,
     DehydratedBidSubmissionFuluWithMergingData, DehydratedBidSubmissionGloas,
-    DehydratedBidSubmissionGloasV1, DehydratedBidSubmissionGloasV1WithMergingData, ForkName,
-    ForkVersionDecode, GloasBidSubmission, MergeType, SignedBidSubmission, SignedBidSubmissionFulu,
-    SignedBidSubmissionGloas, SignedBidSubmissionWithAdjustments,
-    SignedBidSubmissionWithAdjustmentsAndMergingData, SignedBidSubmissionWithMergingData,
-    Submission, WithAdjustments, WithAdjustmentsAndMergingData, WithMergingData,
+    DehydratedBidSubmissionGloasV1WithMergingData, ForkName, ForkVersionDecode, GloasBidSubmission,
+    MergeType, SignedBidSubmission, SignedBidSubmissionFulu, SignedBidSubmissionGloas,
+    SignedBidSubmissionWithAdjustments, SignedBidSubmissionWithAdjustmentsAndMergingData,
+    SignedBidSubmissionWithMergingData, Submission, WithAdjustments, WithAdjustmentsAndMergingData,
+    WithMergingData,
 };
 use http::{
     HeaderMap, HeaderValue, StatusCode,
@@ -537,9 +537,9 @@ impl SubmissionDecoder {
 
             (sub, Some(adjustment_data))
         } else if gloas {
-            let sub: DehydratedBidSubmissionGloasV1 = self.decode_by_fork(body, self.fork_name)?;
+            let sub: DehydratedBidSubmissionGloas = self.decode_by_fork(body, self.fork_name)?;
 
-            (DehydratedBidSubmission::Gloas(sub.into()), None)
+            (DehydratedBidSubmission::Gloas(sub), None)
         } else {
             let submission: DehydratedBidSubmission = self.decode_by_fork(body, self.fork_name)?;
 
