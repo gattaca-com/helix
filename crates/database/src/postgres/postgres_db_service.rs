@@ -2157,9 +2157,9 @@ impl PostgresDatabaseService {
         let rows_affected = client
             .execute(
                 "
-                    UPDATE builder_info SET collateral = $1
+                    UPDATE builder_info SET collateral = $1::numeric
                     WHERE public_key = $2
-                       OR ($1 > 0
+                       OR ($1::numeric > 0
                            AND collateral > 0
                            AND builder_id IS NOT NULL
                            AND builder_id = (
