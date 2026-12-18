@@ -81,7 +81,7 @@ async fn update_builder_collateral_scopes_zero_to_one_key() -> Result<(), Box<dy
     let collateral = async |pubkey: BlsPublicKeyBytes| -> Result<String, tokio_postgres::Error> {
         let row = client
             .query_one("SELECT collateral::text FROM builder_info WHERE public_key = $1", &[
-                &pubkey.as_slice()
+                &pubkey.as_slice(),
             ])
             .await?;
         Ok(row.get(0))
