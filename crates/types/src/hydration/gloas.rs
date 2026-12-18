@@ -6,7 +6,7 @@ use bytes::Bytes;
 use lh_types::{ForkName, ForkVersionDecode};
 use rustc_hash::FxHasher;
 use serde::{Deserialize, Serialize};
-use silver_ssz::ssz_view::ExecutionPayloadView;
+use silver_ssz::ssz_view::{ExecutionPayloadView, MAX_PAYLOAD_SIZE};
 use ssz::{Decode, DecodeError, Encode};
 use ssz_derive::{Decode, Encode};
 
@@ -30,6 +30,8 @@ const TRANSACTIONS_OFFSET_AT: usize = 504;
 const WITHDRAWALS_OFFSET_AT: usize = 508;
 const BLOCK_ACCESS_LIST_OFFSET_AT: usize = 528;
 const MAX_RLP_LIST_HEADER: usize = 9;
+const MAX_BAL_REFS: usize = 1 << 17;
+const MAX_BAL_BYTES: usize = MAX_PAYLOAD_SIZE;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(from = "DehydratedBidSubmissionGloasV1")]
@@ -126,7 +128,8 @@ impl<'a> DehydratedBalView<'a> {
             new_items_offset < 8 ||
             new_items_offset > bytes.len() ||
             !(new_items_offset - 8).is_multiple_of(size_of::<u64>()) ||
-            !byte_list_layout_ok(&bytes[new_items_offset..], usize::MAX, usize::MAX)
+            (new_items_offset - 8) / size_of::<u64>() > MAX_BAL_REFS ||
+            !byte_list_layout_ok(&bytes[new_items_offset..], MAX_BAL_REFS, MAX_BAL_BYTES)
         {
             return None;
         }
@@ -410,15 +413,41 @@ impl DehydratedBidSubmissionGloas {
             return false;
         }
         let bal = self.block_access_list();
-        bal.refs().filter(|&r| r == NEXT_FULL_ITEM).count() <= bal.new_items().len() &&
-            bal.refs().all(|r| r == NEXT_FULL_ITEM || cache.bal_entries.contains_key(&r))
+        if bal.refs().len() > MAX_BAL_REFS {
+            return false;
+        }
+        let mut new_items = bal.new_items();
+        let mut bal_bytes = 0usize;
+        for r in bal.refs() {
+            let entry_len = if r == NEXT_FULL_ITEM {
+                let Some(entry) = new_items.next() else {
+                    return false;
+                };
+                entry.len()
+            } else {
+                let Some(entry) = cache.bal_entries.get(&r) else {
+                    return false;
+                };
+                entry.len()
+            };
+            let Some(next) = bal_bytes.checked_add(entry_len) else {
+                return false;
+            };
+            if next > MAX_BAL_BYTES {
+                return false;
+            }
+            bal_bytes = next;
+        }
+        true
     }
 
     pub(super) fn feed(&self, cache: &mut Cache) {
         for entry in self.block_access_list().new_items() {
-            let key = bal_entry_key(entry);
-            if key != NEXT_FULL_ITEM {
-                cache.bal_entries.insert(key, entry.to_vec());
+            if entry.len() <= MAX_BAL_BYTES {
+                let key = bal_entry_key(entry);
+                if key != NEXT_FULL_ITEM {
+                    cache.bal_entries.insert(key, entry.to_vec());
+                }
             }
         }
         if self.0.withdrawals_ref == 0 &&
@@ -504,9 +533,17 @@ impl DehydratedBidSubmissionGloas {
         tx_list.extend_from_slice(&tx_body);
 
         let bal = DehydratedBalView(&dehydrated[block_access_list_offset..]);
+        let num_bal_refs = bal.refs().len();
+        if num_bal_refs > MAX_BAL_REFS {
+            return Err(HydrationError::TooManyBalEntries {
+                entries: num_bal_refs,
+                max: MAX_BAL_REFS,
+            });
+        }
         let mut new_bal_items = bal.new_items();
         cache.bal_buf.clear();
         cache.bal_buf.resize(MAX_RLP_LIST_HEADER, 0);
+        let mut bal_bytes = 0usize;
         let mut bal_cache_hits = 0;
         for (index, bal_ref) in bal.refs().enumerate() {
             let entry: &[u8] = if bal_ref == NEXT_FULL_ITEM {
@@ -514,9 +551,11 @@ impl DehydratedBidSubmissionGloas {
                     last_err = Err(HydrationError::MissingFullBalEntry { index });
                     continue;
                 };
-                let key = bal_entry_key(entry);
-                if key != NEXT_FULL_ITEM {
-                    cache.bal_entries.insert(key, entry.to_vec());
+                if entry.len() <= MAX_BAL_BYTES {
+                    let key = bal_entry_key(entry);
+                    if key != NEXT_FULL_ITEM {
+                        cache.bal_entries.insert(key, entry.to_vec());
+                    }
                 }
                 entry
             } else if let Some(cached) = cache.bal_entries.get(&bal_ref) {
@@ -526,6 +565,13 @@ impl DehydratedBidSubmissionGloas {
                 last_err = Err(HydrationError::UnknownBalEntry { index, key: bal_ref });
                 continue;
             };
+            let Some(next) = bal_bytes.checked_add(entry.len()) else {
+                return Err(HydrationError::BalTooLarge { bytes: usize::MAX, max: MAX_BAL_BYTES });
+            };
+            if next > MAX_BAL_BYTES {
+                return Err(HydrationError::BalTooLarge { bytes: next, max: MAX_BAL_BYTES });
+            }
+            bal_bytes = next;
             cache.bal_buf.extend_from_slice(entry);
         }
         let bal_header =
@@ -731,5 +777,50 @@ mod tests {
         let view = DehydratedBalView::parse(&empty).expect("empty BAL parses");
         assert_eq!(view.refs().len(), 0);
         assert_eq!(view.new_items().len(), 0);
+
+        let too_many_refs =
+            DehydratedBlockAccessList { refs: vec![1; MAX_BAL_REFS + 1], new_items: Vec::new() }
+                .as_ssz_bytes();
+        assert!(DehydratedBalView::parse(&too_many_refs).is_none());
+    }
+
+    #[test]
+    fn oversized_bal_hydration_is_rejected() {
+        let large_entry = rlp_item(&vec![0xab; 64 * 1024]);
+        let seed = sample_v1(DehydratedBlockAccessList {
+            refs: vec![NEXT_FULL_ITEM],
+            new_items: vec![BlockAccessListBytes(large_entry.clone().into())],
+        });
+        let pubkey = seed.message.trace.builder_pubkey;
+        let mut cache = HydrationCache::new();
+        let seed_sub = DehydratedBidSubmission::Gloas(seed.into());
+        assert!(cache.can_hydrate(&seed_sub, 9));
+        cache.hydrate(seed_sub, 9).expect("seed entry caches");
+
+        let repeat = MAX_BAL_BYTES / large_entry.len() + 1;
+        let mut amplified = sample_v1(DehydratedBlockAccessList {
+            refs: vec![bal_entry_key(&large_entry); repeat],
+            new_items: Vec::new(),
+        });
+        amplified.message.trace.builder_pubkey = pubkey;
+        let amp_sub = DehydratedBidSubmission::Gloas(amplified.into());
+        assert!(!cache.can_hydrate(&amp_sub, 9));
+        assert!(matches!(
+            cache.hydrate(amp_sub, 9),
+            Err(HydrationError::BalTooLarge { max, .. }) if max == MAX_BAL_BYTES
+        ));
+
+        let mut too_many = sample_v1(DehydratedBlockAccessList {
+            refs: vec![bal_entry_key(&large_entry); MAX_BAL_REFS + 1],
+            new_items: Vec::new(),
+        });
+        too_many.message.trace.builder_pubkey = pubkey;
+        let too_many_sub = DehydratedBidSubmission::Gloas(too_many.into());
+        assert!(!cache.can_hydrate(&too_many_sub, 9));
+        assert!(matches!(
+            cache.hydrate(too_many_sub, 9),
+            Err(HydrationError::TooManyBalEntries { entries, max })
+                if entries == MAX_BAL_REFS + 1 && max == MAX_BAL_REFS
+        ));
     }
 }

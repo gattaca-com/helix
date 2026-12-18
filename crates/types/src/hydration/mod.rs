@@ -880,6 +880,12 @@ pub enum HydrationError {
     #[error("block access list ref {index} expects a full entry but none remain")]
     MissingFullBalEntry { index: usize },
 
+    #[error("too many block access list entries: entries {entries}, max {max}")]
+    TooManyBalEntries { entries: usize, max: usize },
+
+    #[error("hydrated block access list too large: bytes {bytes}, max {max}")]
+    BalTooLarge { bytes: usize, max: usize },
+
     #[error("hydrated submission does not decode: {0:?}")]
     Hydrated(DecodeError),
 }
