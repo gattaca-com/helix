@@ -266,8 +266,8 @@ lazy_static! {
     .unwrap();
 
     /// Shared collateral pool state, in ETH. `kind` is gross, reserved, available, reports,
-    /// members or optimistic. Phase 1 of the v4 optimistic spec records these without applying
-    /// them to admission.
+    /// members, optimistic or local_missing. Phase 1 of the v4 optimistic spec records these
+    /// without applying them to admission.
     static ref COLLATERAL_POOL: GaugeVec = register_gauge_vec_with_registry!(
         "collateral_pool",
         "Shared collateral pool state",
