@@ -605,23 +605,27 @@ pub(crate) fn payload_layout_ok(d: &[u8]) -> bool {
         transactions_layout_ok(&d[txs..withdrawals])
 }
 
-fn transactions_layout_ok(txs: &[u8]) -> bool {
-    if txs.is_empty() {
+pub(crate) fn byte_list_layout_ok(list: &[u8], max_items: usize, max_item_bytes: usize) -> bool {
+    if list.is_empty() {
         return true;
     }
-    if txs.len() < 4 {
+    if list.len() < 4 {
         return false;
     }
-    let first = u32_at(txs, 0);
-    if !first.is_multiple_of(4) || first > txs.len() || first / 4 > MAX_TRANSACTIONS_PER_PAYLOAD {
+    let first = u32_at(list, 0);
+    if first < 4 || !first.is_multiple_of(4) || first > list.len() || first / 4 > max_items {
         return false;
     }
     let count = first / 4;
     (0..count).all(|i| {
-        let start = u32_at(txs, 4 * i);
-        let end = if i + 1 < count { u32_at(txs, 4 * (i + 1)) } else { txs.len() };
-        start <= end && end <= txs.len() && end - start <= MAX_BYTES_PER_TRANSACTION
+        let start = u32_at(list, 4 * i);
+        let end = if i + 1 < count { u32_at(list, 4 * (i + 1)) } else { list.len() };
+        start <= end && end <= list.len() && end - start <= max_item_bytes
     })
+}
+
+fn transactions_layout_ok(txs: &[u8]) -> bool {
+    byte_list_layout_ok(txs, MAX_TRANSACTIONS_PER_PAYLOAD, MAX_BYTES_PER_TRANSACTION)
 }
 
 fn blobs_bundle_layout_ok(bundle: &[u8]) -> bool {

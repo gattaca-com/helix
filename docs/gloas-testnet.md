@@ -256,11 +256,12 @@ execution rather than as a hash mismatch.
 - **The reth simulator.** No Amsterdam support; tracked in #518.
 - **Bid adjustments on Gloas and mergeable Gloas submissions.** Each is
   refused explicitly rather than decoded into a Fulu shape that would drop the
-  access list. Dehydrated Gloas submissions are accepted over TCP with the
-  `DEHYDRATED_V2` flag, in the v2 field order with the Gloas payload and
-  requests, plus `bal_refs` keying the access list entries like `tx_refs` key
-  transactions; and over HTTP in the v1 shape (keys inline in `transactions`,
-  commitments as blob refs, withdrawals and access list inline).
+  access list. Dehydrated Gloas submissions carry a `DehydratedBlockAccessList`
+  (`{ refs: List[uint64], new_items: List[bytes] }`, `0` = next new item,
+  otherwise `FxHash` of the raw RLP `AccountChanges` entry) in place of
+  `execution_payload.block_access_list` with no `tx_root` field, over both
+  HTTP (`X-Hydrate: true`) and TCP (`DEHYDRATED_V2`, alongside `tx_refs` and
+  `withdrawals_ref`).
 - **Inclusion lists** in the ethrex simulation role. A block violating a
   submitted list passes here and fails in `crates/simulator`.
 

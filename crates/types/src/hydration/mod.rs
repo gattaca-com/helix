@@ -14,7 +14,8 @@ mod gloas;
 
 pub use gloas::{
     DehydratedBidSubmissionGloas, DehydratedBidSubmissionGloasV1,
-    DehydratedBidSubmissionGloasV1WithMergingData, bal_entry_key,
+    DehydratedBidSubmissionGloasV1WithMergingData, DehydratedBlockAccessList,
+    DehydratedExecutionPayloadGloas, bal_entry_key,
 };
 
 use crate::{
@@ -26,6 +27,7 @@ use crate::{
 };
 
 /// A bid submission where transactions and blobs may be replaced by hashes instead of payload
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum DehydratedBidSubmission {
@@ -709,6 +711,7 @@ struct Cache {
     withdrawals: FxHashMap<u64, CachedWithdrawals>,
     /// Gloas block access list entries, keyed by [`bal_entry_key`].
     bal_entries: FxHashMap<u64, Vec<u8>>,
+    bal_buf: Vec<u8>,
 }
 
 impl Cache {
@@ -718,6 +721,7 @@ impl Cache {
             blobs_fulu: FxHashMap::default(),
             withdrawals: FxHashMap::default(),
             bal_entries: FxHashMap::default(),
+            bal_buf: Vec::new(),
         }
     }
 
@@ -727,6 +731,7 @@ impl Cache {
             blobs_fulu: FxHashMap::with_capacity_and_hasher(1_000, Default::default()),
             withdrawals: FxHashMap::with_capacity_and_hasher(4, Default::default()),
             bal_entries: FxHashMap::with_capacity_and_hasher(4_000, Default::default()),
+            bal_buf: Vec::new(),
         }
     }
 
@@ -735,6 +740,7 @@ impl Cache {
         self.blobs_fulu.clear();
         self.withdrawals.clear();
         self.bal_entries.clear();
+        self.bal_buf.clear();
     }
 }
 
@@ -874,8 +880,11 @@ pub enum HydrationError {
     #[error("block access list ref {index} expects a full entry but none remain")]
     MissingFullBalEntry { index: usize },
 
-    #[error("block access list is not a well-formed rlp list")]
-    InvalidBlockAccessList,
+    #[error("too many block access list entries: entries {entries}, max {max}")]
+    TooManyBalEntries { entries: usize, max: usize },
+
+    #[error("hydrated block access list too large: bytes {bytes}, max {max}")]
+    BalTooLarge { bytes: usize, max: usize },
 
     #[error("hydrated submission does not decode: {0:?}")]
     Hydrated(DecodeError),
