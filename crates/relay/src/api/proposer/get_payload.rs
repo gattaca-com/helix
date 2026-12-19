@@ -342,6 +342,12 @@ impl<A: Api> ProposerApi<A> {
             warn!("request for past slot");
             return Err(ProposerApiError::RequestForPastSlot { request_slot: slot, head_slot });
         }
+        if slot != slot_duty.slot {
+            return Err(ProposerApiError::RequestWrongSlot {
+                request_slot: slot.as_u64(),
+                bid_slot: slot_duty.slot.as_u64(),
+            });
+        }
 
         let proposer_key = self.local_cache.proposer_key(slot, &proposer_public_key)?;
         let payload_kind = self
