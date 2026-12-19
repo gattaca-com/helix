@@ -113,6 +113,9 @@ pub enum ProposerApiError {
     #[error("blob kzg commitments mismatch in blinded block and payload")]
     BlobKzgCommitmentsMismatch,
 
+    #[error("execution requests mismatch in blinded block and bid")]
+    ExecutionRequestsMismatch,
+
     #[error("ssz error: {0:?}")]
     SszError(SszError),
 
@@ -223,6 +226,7 @@ impl ProposerApiError {
             ProposerApiError::InternalSlotMismatchesWithSlotDuty { .. } |
             ProposerApiError::InvalidBlindedBlockSlot { .. } |
             ProposerApiError::BlobKzgCommitmentsMismatch |
+            ProposerApiError::ExecutionRequestsMismatch |
             ProposerApiError::SszError(_) |
             ProposerApiError::SszDecodeError(_) |
             ProposerApiError::SigError(_) |
