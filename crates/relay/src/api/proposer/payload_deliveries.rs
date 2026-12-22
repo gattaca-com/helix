@@ -1,20 +1,18 @@
 use std::{
     borrow::Cow,
-    mem::{replace, take},
-    net::SocketAddr,
+    mem::replace,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use alloy_primitives::B256;
-use flux::{spine::SpineAdapter, tile::Tile};
 use flux_network::{
     Network, Token,
     http::{HttpNetwork, HttpPool, RequestId},
 };
 use futures::FutureExt;
 use helix_common::{
-    GetPayloadTrace, Route, RouterConfig,
+    GetPayloadTrace, Route,
     api_provider::header_ip_addr,
     beacon::{BeaconClient, BeaconClientError, MultiBeaconClient, types::BroadcastValidation},
     decoder::{Encoding, HEADER_SSZ},
@@ -39,7 +37,6 @@ use super::{
     },
 };
 use crate::{
-    HelixSpine,
     api::{
         Api,
         router::count_request_timeout,
@@ -258,7 +255,7 @@ impl BeaconNode {
     }
 }
 
-struct PayloadDeliveries<A: Api> {
+pub(super) struct PayloadDeliveries<A: Api> {
     api: Arc<ProposerApi<A>>,
     beacon_net: Network,
     beacon_nodes: Vec<BeaconNode>,
@@ -267,7 +264,7 @@ struct PayloadDeliveries<A: Api> {
 }
 
 impl<A: Api> PayloadDeliveries<A> {
-    fn new(api: Arc<ProposerApi<A>>) -> Self {
+    pub(super) fn new(api: Arc<ProposerApi<A>>) -> Self {
         let mut beacon_net = Network::default();
         let beacon_nodes = api
             .multi_beacon_client
@@ -278,14 +275,18 @@ impl<A: Api> PayloadDeliveries<A> {
         Self { api, beacon_net, beacon_nodes, deliveries: Vec::new(), duplicates: Vec::new() }
     }
 
-    fn drop_callers(&mut self, closed: &FxHashSet<Token>) {
+    pub(super) fn is_idle(&self) -> bool {
+        self.deliveries.is_empty() && self.duplicates.is_empty()
+    }
+
+    pub(super) fn drop_callers(&mut self, closed: &FxHashSet<Token>) {
         for delivery in &mut self.deliveries {
             delivery.caller.take_if(|caller| closed.contains(&caller.responder.token));
         }
         self.duplicates.retain(|waiting| !closed.contains(&waiting.caller.responder.token));
     }
 
-    fn on_request(
+    pub(super) fn on_request(
         &mut self,
         server: &mut ApiServer,
         request: Inbound,
@@ -390,7 +391,7 @@ impl<A: Api> PayloadDeliveries<A> {
         }
     }
 
-    fn poll(&mut self, server: &mut ApiServer, now: Instant) -> bool {
+    pub(super) fn poll(&mut self, server: &mut ApiServer, now: Instant) -> bool {
         let fetched = self.take_fetched(server);
         let published = self.poll_beacon_nodes();
         let advanced = self.advance(server, now);
@@ -689,53 +690,5 @@ impl<A: Api> PayloadDeliveries<A> {
             },
             response,
         };
-    }
-}
-
-pub struct GetPayloadTile<A: Api> {
-    server: ApiServer,
-    requests: Vec<Inbound>,
-    closed: Vec<Token>,
-    closed_now: FxHashSet<Token>,
-    deliveries: PayloadDeliveries<A>,
-}
-
-impl<A: Api> GetPayloadTile<A> {
-    pub fn new(addrs: &[SocketAddr], config: &RouterConfig, api: Arc<ProposerApi<A>>) -> Self {
-        let served = [(Route::GetPayload, "POST"), (Route::GetPayloadV2, "POST")];
-        Self {
-            server: ApiServer::new("get_payload", addrs, config, &served),
-            requests: Vec::new(),
-            closed: Vec::new(),
-            closed_now: FxHashSet::default(),
-            deliveries: PayloadDeliveries::new(api),
-        }
-    }
-}
-
-impl<A: Api> Tile<HelixSpine> for GetPayloadTile<A> {
-    fn loop_body(&mut self, adapter: &mut SpineAdapter<HelixSpine>) {
-        let mut requests = take(&mut self.requests);
-        let mut worked = self.server.poll(&mut requests, &mut self.closed);
-        for request in requests.drain(..) {
-            let version = match request.route {
-                Route::GetPayload => ProposerApiVersion::V1,
-                Route::GetPayloadV2 => ProposerApiVersion::V2,
-                route => unreachable!("{route:?} is not served by this tile"),
-            };
-            self.deliveries.on_request(&mut self.server, request, version);
-        }
-        self.requests = requests;
-
-        if !self.closed.is_empty() {
-            self.closed_now.extend(self.closed.drain(..));
-            self.deliveries.drop_callers(&self.closed_now);
-            self.closed_now.clear();
-        }
-
-        worked |= self.deliveries.poll(&mut self.server, Instant::now());
-        if worked {
-            adapter.mark_work();
-        }
     }
 }

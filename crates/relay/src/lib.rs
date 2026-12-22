@@ -33,7 +33,7 @@ pub use crate::{
     api::{
         Api, BidAdjustor, DefaultBidAdjustor, FutureBidSubmissionResult,
         builder::TopBidTile,
-        proposer::{GetPayloadTile, ProposerApi, ProposerApiTile},
+        proposer::{ProposerApi, ProposerApiTile},
         start_admin_service, start_api_service,
     },
     auctioneer::{

@@ -5,7 +5,7 @@ pub(crate) mod get_header;
 pub(crate) mod get_payload;
 mod header_stream;
 mod ip_tracker;
-mod payload_tile;
+mod payload_deliveries;
 mod register;
 mod request_auth;
 mod submit_builder_preferences;
@@ -35,7 +35,6 @@ use http::{
     header::{CONTENT_LENGTH, HOST, USER_AGENT},
 };
 use hyper::StatusCode;
-pub use payload_tile::GetPayloadTile;
 pub use tile::ProposerApiTile;
 use uuid::Uuid;
 
