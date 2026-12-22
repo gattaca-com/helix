@@ -61,8 +61,14 @@ impl MultiBeaconClient {
             })
             .collect::<Vec<_>>();
 
+        Self::block_published((join_all(handles).await).into_iter().flatten())
+    }
+
+    pub fn block_published(
+        node_outcomes: impl Iterator<Item = Result<u16, BeaconClientError>>,
+    ) -> Result<(), BeaconClientError> {
         let mut last_error: Option<BeaconClientError> = None;
-        for res in (join_all(handles).await).into_iter().flatten() {
+        for res in node_outcomes {
             let already_have_content_error =
                 last_error.as_ref().is_some_and(|e| e.is_block_content_error());
             match res {

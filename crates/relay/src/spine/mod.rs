@@ -72,6 +72,9 @@ pub struct HelixSpine {
     #[queue(size(2usize.pow(10)))]
     pub get_payload_answered: SpineQueue<messages::GetPayloadAnswered>,
 
+    #[queue(size(2usize.pow(12)))]
+    pub payload_updates: SpineQueue<messages::PayloadUpdate>,
+
     /// Proposer API → DataGatherer: the answer to each `registerValidator` request.
     #[queue(size(2usize.pow(12)))]
     pub registrations_answered: SpineQueue<messages::RegistrationsAnswered>,

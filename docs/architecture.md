@@ -256,10 +256,22 @@ ids and request metrics.
 - `GET /eth/v1/builder/header/:slot/:parent/:pubkey`: held here for its timing-game
   delay, then asked of the Auctioneer over the `event` channel. The answer comes back
   on `header_replies`, and the tile signs and sends it.
+- `POST /eth/v1/builder/blinded_blocks` and `POST /eth/v2/builder/blinded_blocks`
+  (`api/proposer/payload_deliveries.rs`): the signed block is checked here and asked
+  of the Auctioneer over the `event` channel. The payload comes back on a oneshot, and
+  the tile publishes the block to the beacon nodes over Flux's pooled HTTP and answers
+  the proposer. Requests carrying one signed block share one delivery, also with the
+  ones served on tokio (the API server's and those gossiped by peer relays). The gossip
+  to peer relays and the database writes are handed to tokio, and nothing waits on them.
+
+Each turn takes `get_payload` first, then a few `get_header` answers: a valid
+`get_payload` ends the slot's auction, so the headers behind it no longer matter.
 
 ```
 Proposers ===[HTTP]==> this --[event crossbeam]----------> Auctioneer
                             <--[header_replies crossbeam]--
+                            <--[payload oneshot]-----------
+                            ===[HTTP]==> Beacon nodes (publish block)
 Housekeeper --[spine: SlotMsg]--> this (head slot and next duty, kept locally)
 ```
 

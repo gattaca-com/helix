@@ -27,6 +27,8 @@ use tracing::{debug, error, info_span};
 use super::{
     CONSENSUS_VERSION_HEADER, ProposerApi, ProposerApiError,
     get_header::{LastGossipedPayload, SignedBidCache, TimeoutGuard},
+    get_payload::ProposerApiVersion,
+    payload_deliveries::PayloadDeliveries,
 };
 use crate::{
     HelixSpine,
@@ -44,7 +46,8 @@ use crate::{
 const JSON: (&str, &str) = ("content-type", "application/json");
 /// Answers written per turn. The rest wait a turn, so that a burst of answers does not
 /// keep the tile from reading new requests and releasing held ones on time.
-const MAX_ANSWERS_PER_TURN: usize = 32;
+const MAX_ANSWERS_PER_TURN: usize = 4;
+const MAX_PAYLOAD_REQUESTS_PER_TURN: usize = 4;
 /// Requests released to the auctioneer, and requests timed out, per turn. Either is cheap, so
 /// this is far above the answers: it only bounds a turn in which thousands fall due at once.
 const MAX_DUE_PER_TURN: usize = 256;
@@ -99,6 +102,7 @@ pub struct ProposerApiTile<A: Api> {
     bids_tx: Sender<(u64, GetHeaderResult)>,
     bids_rx: Receiver<(u64, GetHeaderResult)>,
     signed: SignedBidCache,
+    payloads: PayloadDeliveries<A>,
     gossiped: LastGossipedPayload,
 }
 
@@ -110,13 +114,19 @@ impl<A: Api> ProposerApiTile<A> {
         terminating: Arc<AtomicBool>,
         slot_events: Arc<SharedVector<SlotUpdate>>,
     ) -> Self {
-        let served = [(Route::Status, "GET"), (Route::GetHeader, "GET")];
+        let served = [
+            (Route::Status, "GET"),
+            (Route::GetHeader, "GET"),
+            (Route::GetPayload, "POST"),
+            (Route::GetPayloadV2, "POST"),
+        ];
         // Unbounded, but it never holds more than one answer per pending request.
         let (bids_tx, bids_rx) = crossbeam_channel::unbounded();
         Self {
             server: ApiServer::new("proposer_api", addrs, config, &served),
             requests: Vec::new(),
             closed: Vec::new(),
+            payloads: PayloadDeliveries::new(api.clone()),
             api,
             terminating,
             slot_events,
@@ -376,7 +386,23 @@ impl<A: Api> Tile<HelixSpine> for ProposerApiTile<A> {
 
         let mut requests = std::mem::take(&mut self.requests);
         let mut worked = self.server.poll(&mut requests, &mut self.closed);
-        for request in requests.drain(..) {
+        for request in requests
+            .extract_if(.., |request| {
+                matches!(request.route, Route::GetPayload | Route::GetPayloadV2)
+            })
+            .take(MAX_PAYLOAD_REQUESTS_PER_TURN)
+        {
+            let version = match request.route {
+                Route::GetPayload => ProposerApiVersion::V1,
+                _ => ProposerApiVersion::V2,
+            };
+            self.payloads.on_request(&mut self.server, request, version);
+        }
+        worked |= self.payloads.poll(&mut self.server, Instant::now());
+
+        for request in requests.extract_if(.., |request| {
+            !matches!(request.route, Route::GetPayload | Route::GetPayloadV2)
+        }) {
             match request.route {
                 Route::Status => {
                     let terminating = self.terminating.load(Ordering::Relaxed);
@@ -394,6 +420,7 @@ impl<A: Api> Tile<HelixSpine> for ProposerApiTile<A> {
             self.closed_now.extend(self.closed.drain(..));
             let closed = &self.closed_now;
             self.headers.retain(|_, pending| !closed.contains(&pending.responder.token));
+            self.payloads.drop_callers(closed);
             self.closed_now.clear();
         }
 
@@ -407,7 +434,7 @@ impl<A: Api> Tile<HelixSpine> for ProposerApiTile<A> {
         // The sweep stops the tile for as long as it takes, so it waits for a moment
         // with nobody held.
         self.prune_due |= self.prune.fired();
-        if self.prune_due && self.headers.is_empty() {
+        if self.prune_due && self.headers.is_empty() && self.payloads.is_idle() {
             self.prune_due = false;
             self.server.prune_limiters();
         }

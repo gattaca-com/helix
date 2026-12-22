@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+use flux::{spine::StandaloneProducer, timing::IngestionTime, utils::ArrayStr};
 use helix_common::{metrics::GossipMetrics, spawn_tracked};
 use parking_lot::RwLock;
 use prost::Message;
@@ -9,16 +10,20 @@ use tokio::{
 };
 use tonic::{Request, Response, Status, codec::CompressionEncoding, transport::Channel};
 use tracing::{error, warn};
+use uuid::Uuid;
 
-use crate::gossip::{
-    auth::{GOSSIP_TOKEN_ENV_VAR, GossipToken},
-    error::GossipError,
-    grpc::{
-        self,
-        gossip_service_client::GossipServiceClient,
-        gossip_service_server::{GossipService, GossipServiceServer},
+use crate::{
+    gossip::{
+        auth::{GOSSIP_TOKEN_ENV_VAR, GossipToken},
+        error::GossipError,
+        grpc::{
+            self,
+            gossip_service_client::GossipServiceClient,
+            gossip_service_server::{GossipService, GossipServiceServer},
+        },
+        types::{BroadcastGetPayloadParams, BroadcastPayloadParams, GossipedMessage},
     },
-    types::{BroadcastGetPayloadParams, BroadcastPayloadParams, GossipedMessage},
+    spine::messages::{PayloadGossipSent, PayloadUpdate},
 };
 
 const PAYLOAD_ID: &str = "payload";
@@ -200,12 +205,28 @@ impl GrpcGossiperClientManager {
     /// Broadcast a payload. This payload will always be saved to the receiving relay's Autcioneer.
     /// This is because, the local relay has saved the payload's header and may have served it for
     /// get_header. Only validated Payloads are gossiped.
-    pub async fn broadcast_payload(&self, request: grpc::BroadcastPayloadParams) {
+    pub async fn broadcast_payload(
+        &self,
+        request: grpc::BroadcastPayloadParams,
+        gossip_id: Uuid,
+        updates: &Arc<StandaloneProducer<PayloadUpdate>>,
+    ) {
         for client in self.clients.iter() {
             let client = client.clone();
             let request = request.clone();
+            let updates = updates.clone();
             spawn_tracked!(async move {
-                if let Err(err) = client.broadcast_payload(request).await {
+                let sent = client.broadcast_payload(request).await;
+                updates.produce_with_ingestion(
+                    PayloadUpdate::GossipSent(PayloadGossipSent {
+                        gossip_id,
+                        peer: ArrayStr::from_str_truncate(&client.endpoint),
+                        is_success: sent.is_ok(),
+                        ..Default::default()
+                    }),
+                    IngestionTime::now(),
+                );
+                if let Err(err) = sent {
                     error!(%err, "failed to broadcast payload");
                 }
             });

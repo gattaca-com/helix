@@ -31,7 +31,7 @@ type SignatureKey = [u8; 96];
 /// What dedup waiters get from the primary: the response, or its error's status and message,
 /// since `ProposerApiError` is not `Clone`.
 pub type DedupPayloadResult = Result<GetPayloadResponse, (StatusCode, String)>;
-type SharedPayloadFut = Shared<Receiver<Arc<DedupPayloadResult>>>;
+pub type SharedPayloadFut = Shared<Receiver<Arc<DedupPayloadResult>>>;
 //Shared<Pin<Box<dyn Future<Output = Arc<DedupPayloadResult>> + Send + 'static>>>;
 
 pub enum GetPayloadKind {

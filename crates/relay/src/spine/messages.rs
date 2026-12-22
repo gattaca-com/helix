@@ -5,7 +5,9 @@ use helix_common::SubmissionTrace;
 use helix_tcp_types::Status;
 pub use helix_telemetry::{
     BidUpdate, DecodedSubmission, GetHeaderServed, GetHeaderTimedOut, GetPayloadAnswered,
-    MergedBlockMsg, ProposerRegistered, ProposerRequest, ProposerRequestKind, RegistrationOutcome,
+    MergedBlockMsg, PayloadFetched, PayloadGossipCause, PayloadGossipQueued, PayloadGossipSent,
+    PayloadGossipStarted, PayloadPublishFinished, PayloadPublishOutcome, PayloadPublishStarted,
+    PayloadUpdate, ProposerRegistered, ProposerRequest, ProposerRequestKind, RegistrationOutcome,
     RegistrationsAnswered, SimFinished, SimPreviousSlotDrops, SimStarted, SimTxIncluded, SimUpdate,
     SlotMsg, TopBidUpdate,
 };

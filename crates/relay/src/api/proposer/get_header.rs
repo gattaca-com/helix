@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
@@ -28,7 +27,6 @@ use helix_common::{
     decoder::{Encoding, HEADER_SSZ},
     metrics::{BID_SIGNING_LATENCY, HEADER_TIMEOUT_FETCH, HEADER_TIMEOUT_SLEEP},
     signing::RelaySigningContext,
-    spawn_tracked,
     utils::{extract_request_id, utcnow_ms, utcnow_ns},
 };
 use helix_types::{BuilderBid, ForkName, GetHeaderResponse, SignedBuilderBid, Slot};
@@ -37,7 +35,7 @@ use http::{
     header::{CONTENT_TYPE, USER_AGENT},
 };
 use ssz::Encode;
-use tracing::{Instrument, debug, error, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use super::ProposerApi;
 use crate::{
@@ -47,7 +45,9 @@ use crate::{
         router::Terminating,
     },
     auctioneer::PayloadEntry,
-    spine::messages::{GetHeaderServed, GetHeaderTimedOut, ProposerRequestKind},
+    spine::messages::{
+        GetHeaderServed, GetHeaderTimedOut, PayloadGossipCause, ProposerRequestKind,
+    },
 };
 
 pub(super) struct ValidatedHeaderRequest {
@@ -222,22 +222,14 @@ impl<A: Api> ProposerApi<A> {
                 ip_addr.map(|ip| self.ip_tracker.increment(params.slot, &ip)).unwrap_or_default();
             let operator_share = ip_gate < self.relay_config.ip_frequency_threshold;
             if gossiped.is_none_or(|last| last.record_unless_sent(bid_block_hash, operator_share)) {
-                let proposer_api = self.clone();
-                spawn_tracked!(
-                    async move {
-                        info!("gossiping payload");
-                        proposer_api
-                            .gossip_payload(
-                                params.slot.into(),
-                                &params.pubkey,
-                                Cow::Owned(payload_and_blobs),
-                                fork,
-                                Cow::Owned(bid_data),
-                                operator_share,
-                            )
-                            .await;
-                    }
-                    .in_current_span()
+                self.spawn_payload_gossip(
+                    PayloadGossipCause::GetHeader,
+                    params.slot.into(),
+                    params.pubkey,
+                    payload_and_blobs,
+                    fork,
+                    bid_data,
+                    operator_share,
                 );
             }
         }

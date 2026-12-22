@@ -25,7 +25,7 @@ pub use builder_identity::GloasBuilderIdentity;
 use flux::{spine::SpineProducers as _, tile::Tile};
 use flux_profiler::timed;
 use flux_utils::SharedVector;
-pub use handle::{AuctioneerHandle, GetPayloadKind};
+pub use handle::{AuctioneerHandle, DedupPayloadResult, GetPayloadKind, SharedPayloadFut};
 use helix_common::{
     ForkKey, PayloadAttributesUpdate, RelayConfig,
     alerts::AlertManager,
@@ -45,8 +45,8 @@ use helix_types::Slot;
 use rustc_hash::FxHashMap;
 use tracing::{debug, error, info, trace, warn};
 pub use types::{
-    Event, GetHeaderResult, GetPayloadResultData, InternalBidSubmissionHeader, PayloadEntry, Reply,
-    SeenBlock, SlotData, SubmissionData, SubmissionPayload,
+    Event, GetHeaderResult, GetPayloadResult, GetPayloadResultData, InternalBidSubmissionHeader,
+    PayloadEntry, Reply, SeenBlock, SlotData, SubmissionData, SubmissionPayload,
 };
 
 use crate::{

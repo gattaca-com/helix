@@ -93,10 +93,14 @@ impl BeaconClient {
             tokio::task::yield_now().await;
         };
 
+        Self::block_outcome(status, &body)
+    }
+
+    pub fn block_outcome(status: u16, body: &[u8]) -> Result<u16, BeaconClientError> {
         match status {
             200 => Ok(200),
             202 => {
-                let body_str = String::from_utf8_lossy(&body);
+                let body_str = String::from_utf8_lossy(body);
                 warn!("Block accepted but not processed: {body_str}");
                 if body_str.contains("duplicate block") {
                     return Ok(200);
@@ -110,7 +114,7 @@ impl BeaconClient {
                 Ok(202)
             }
             _ => {
-                let api_err: ApiError = serde_json::from_slice(&body)?;
+                let api_err: ApiError = serde_json::from_slice(body)?;
                 Err(BeaconClientError::Api(api_err))
             }
         }
