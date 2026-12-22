@@ -7,7 +7,7 @@ use helix_common::{
     Filtering, GetPayloadTrace, RequestTimings,
     api::HEADER_API_KEY,
     api_provider::{ApiProvider, header_ip_addr, header_uuid},
-    beacon::types::BroadcastValidation,
+    beacon::{error::BeaconClientError, types::BroadcastValidation},
     chain_info::ChainInfo,
     decoder::{Encoding, HEADER_SSZ},
     metrics::{BEACON_BLOCK_PUBLISH_FAILURES, GET_PAYLOAD_V1_RESPONSE_WITHHELD},
@@ -16,8 +16,9 @@ use helix_common::{
 };
 use helix_database::types::SavePayloadParams;
 use helix_types::{
-    BlsPublicKeyBytes, ExecPayload, ForkName, GetPayloadResponse, Payload, PayloadAndBlobs,
-    PayloadBidData, SignedBlindedBeaconBlock, SignedBlindedBeaconBlockFulu, Slot, SlotClockTrait,
+    BlsPublicKeyBytes, ExecPayload, ForkName, G1Point, GetPayloadResponse, Payload,
+    PayloadAndBlobs, PayloadBidData, SignedBlindedBeaconBlock, SignedBlindedBeaconBlockFulu, Slot,
+    SlotClockTrait,
 };
 use http::{HeaderValue, StatusCode, header::CONTENT_TYPE};
 use ssz::{Decode, Encode};
@@ -38,10 +39,10 @@ use crate::{
 };
 
 const GET_PAYLOAD_REQUEST_CUTOFF_MS: i64 = 4000;
-const AUCTIONEER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const AUCTIONEER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Copy, Clone)]
-enum PublishOutcome {
+pub(super) enum PublishOutcome {
     Success,
     /// Network/timeout failure — block is valid, proposer can still broadcast.
     Transient,
@@ -55,30 +56,29 @@ pub enum ProposerApiVersion {
     V2,
 }
 
-struct ParsedGetPayload {
-    signed_blinded_block: SignedBlindedBeaconBlock,
-    fork: ForkName,
-    block_hash: B256,
-    slot: Slot,
-    trace: GetPayloadTrace,
-    user_agent: Option<String>,
-    request_id: Uuid,
+pub(super) struct ParsedGetPayload {
+    pub signed_blinded_block: SignedBlindedBeaconBlock,
+    pub fork: ForkName,
+    pub block_hash: B256,
+    pub slot: Slot,
+    pub trace: GetPayloadTrace,
+    pub user_agent: Option<String>,
+    pub request_id: Uuid,
     /// The telemetry record of the answer, less the answer itself.
-    answered: GetPayloadAnswered,
+    pub answered: GetPayloadAnswered,
 }
 
 impl<A: Api> ProposerApi<A> {
-    fn parse_get_payload_request(
+    pub(super) fn parse_get_payload_request(
         &self,
         kind: ProposerRequestKind,
-        timings: RequestTimings,
+        mut trace: GetPayloadTrace,
         headers: &HeaderMap,
-        body: &bytes::Bytes,
+        body: &[u8],
     ) -> Result<ParsedGetPayload, ProposerApiError> {
         let request_id = extract_request_id(headers);
         tracing::Span::current().record("id", request_id.to_string());
 
-        let mut trace = GetPayloadTrace::init_from_timings(timings);
         let user_agent = self.api_provider.get_metadata(headers);
 
         let fork: ForkName = match fork_name_from_header(headers) {
@@ -179,7 +179,7 @@ impl<A: Api> ProposerApi<A> {
             answered,
         } = proposer_api.parse_get_payload_request(
             ProposerRequestKind::GetPayload,
-            timings,
+            GetPayloadTrace::init_from_timings(timings),
             &headers,
             &body,
         )?;
@@ -265,7 +265,7 @@ impl<A: Api> ProposerApi<A> {
             ..
         } = proposer_api.parse_get_payload_request(
             ProposerRequestKind::GetPayloadV2,
-            timings,
+            GetPayloadTrace::init_from_timings(timings),
             &headers,
             &body,
         )?;
@@ -302,10 +302,67 @@ impl<A: Api> ProposerApi<A> {
         }
     }
 
-    fn report_payload_answered(&self, mut answered: GetPayloadAnswered, status: StatusCode) {
+    pub(super) fn report_payload_answered(
+        &self,
+        mut answered: GetPayloadAnswered,
+        status: StatusCode,
+    ) {
         answered.answered_ns = utcnow_ns();
         answered.status = status.as_u16();
         self.payload_answered.produce_with_ingestion(answered, IngestionTime::now());
+    }
+
+    pub(super) fn slot_proposer(
+        &self,
+        slot: Slot,
+        block_hash: B256,
+        request_ns: u64,
+    ) -> Result<SlotProposer, ProposerApiError> {
+        let (head_slot, slot_duty) = self.curr_slot_info.slot_info();
+        let Some(slot_duty) = slot_duty else {
+            warn!("no slot proposer duty");
+            return Err(ProposerApiError::ProposerNotRegistered);
+        };
+
+        let public_key = slot_duty.entry.registration.message.pubkey;
+        let fee_recipient = slot_duty.entry.registration.message.fee_recipient;
+        let filtering = slot_duty.entry.preferences.filtering;
+
+        info!(%head_slot, request_ts = request_ns, %block_hash);
+
+        if slot <= head_slot {
+            warn!("request for past slot");
+            return Err(ProposerApiError::RequestForPastSlot { request_slot: slot, head_slot });
+        }
+
+        let key = self.local_cache.proposer_key(slot, &public_key)?;
+        Ok(SlotProposer { head_slot, public_key, fee_recipient, filtering, key })
+    }
+
+    pub(super) fn on_block_published(
+        &self,
+        published: Result<(), BeaconClientError>,
+        slot: Slot,
+        block_hash: B256,
+        bid: &PayloadBidData,
+    ) -> PublishOutcome {
+        let Err(err) = published else { return PublishOutcome::Success };
+        error!(%err, "error publishing block");
+        BEACON_BLOCK_PUBLISH_FAILURES.inc();
+        if !err.is_block_content_error() {
+            return PublishOutcome::Transient;
+        }
+        let builder_pubkey = bid.builder_pubkey;
+        let reason = format!("block validation failed: {err}");
+        let _ = self.auctioneer_handle.send_event(Event::BuilderDemotion {
+            slot,
+            builder_pubkey,
+            block_hash,
+            bid_value_wei: bid.value,
+            reason,
+        });
+        warn!(%builder_pubkey, %block_hash, slot = %slot, "builder demoted due to block validation failure");
+        PublishOutcome::BlockInvalid
     }
 
     pub async fn _get_payload(
@@ -323,27 +380,13 @@ impl<A: Api> ProposerApi<A> {
             .block_hash()
             .0;
 
-        let (head_slot, slot_duty) = self.curr_slot_info.slot_info();
-        // Verify that we have a proposer connected for the current proposal
-        let Some(slot_duty) = slot_duty else {
-            warn!("no slot proposer duty");
-            return Err(ProposerApiError::ProposerNotRegistered);
-        };
-
-        let proposer_public_key = slot_duty.entry.registration.message.pubkey;
-        let proposer_fee_recipient = slot_duty.entry.registration.message.fee_recipient;
-        let filtering = slot_duty.entry.preferences.filtering;
-
-        info!(%head_slot, request_ts = trace.receive, %block_hash);
         let slot = signed_blinded_block.message().slot();
-
-        // Verify that the request is for the current slot
-        if slot <= head_slot {
-            warn!("request for past slot");
-            return Err(ProposerApiError::RequestForPastSlot { request_slot: slot, head_slot });
-        }
-
-        let proposer_key = self.local_cache.proposer_key(slot, &proposer_public_key)?;
+        let proposer = self.slot_proposer(slot, block_hash, trace.receive)?;
+        let head_slot = proposer.head_slot;
+        let proposer_public_key = proposer.public_key;
+        let proposer_fee_recipient = proposer.fee_recipient;
+        let filtering = proposer.filtering;
+        let proposer_key = proposer.key;
         let payload_kind = self
             .auctioneer_handle
             .get_payload(&self.chain_info, api_version, &proposer_key, signed_blinded_block, *trace)
@@ -446,36 +489,15 @@ impl<A: Api> ProposerApi<A> {
         let payload_clone = to_proposer.data.clone();
 
         let handle = spawn_tracked!(async move {
-            let publish_outcome = match self_clone
+            let published = self_clone
                 .multi_beacon_client
                 .publish_block(
                     Arc::new(to_publish),
                     Some(BroadcastValidation::ConsensusAndEquivocation),
                     fork,
                 )
-                .await
-            {
-                Ok(_) => PublishOutcome::Success,
-                Err(err) => {
-                    error!(%err, "error publishing block");
-                    BEACON_BLOCK_PUBLISH_FAILURES.inc();
-                    if err.is_block_content_error() {
-                        let builder_pubkey = bid.builder_pubkey;
-                        let reason = format!("block validation failed: {err}");
-                        let _ = self_clone.auctioneer_handle.send_event(Event::BuilderDemotion {
-                            slot,
-                            builder_pubkey,
-                            block_hash,
-                            bid_value_wei: bid.value,
-                            reason,
-                        });
-                        warn!(%builder_pubkey, %block_hash, slot = %slot, "builder demoted due to block validation failure");
-                        PublishOutcome::BlockInvalid
-                    } else {
-                        PublishOutcome::Transient
-                    }
-                }
-            };
+                .await;
+            let publish_outcome = self_clone.on_block_published(published, slot, block_hash, &bid);
 
             trace_clone.beacon_client_broadcast = utcnow_ns();
 
@@ -483,18 +505,16 @@ impl<A: Api> ProposerApi<A> {
 
             // While we wait for the block to propagate, we also store the payload information
             trace_clone.on_deliver_payload = utcnow_ns();
-            self_clone
-                .save_delivered_payload_info(
-                    slot.as_u64(),
-                    payload_clone,
-                    &bid,
-                    proposer_public_key,
-                    proposer_fee_recipient,
-                    &trace_clone,
-                    user_agent,
-                    filtering,
-                )
-                .await;
+            self_clone.save_delivered_payload_info(
+                slot.as_u64(),
+                payload_clone,
+                &bid,
+                proposer_public_key,
+                proposer_fee_recipient,
+                &trace_clone,
+                user_agent,
+                filtering,
+            );
 
             (trace_clone, publish_outcome)
         });
@@ -560,6 +580,20 @@ impl<A: Api> ProposerApi<A> {
         slot: Slot,
         request_time_ns: u64,
     ) -> Result<SlotTiming, ProposerApiError> {
+        match self.slot_start(slot, request_time_ns)? {
+            SlotStart::Ahead(until_slot_start) => {
+                sleep(until_slot_start).await;
+                Ok(SlotTiming::OnTime)
+            }
+            SlotStart::Reached(slot_timing) => Ok(slot_timing),
+        }
+    }
+
+    pub(super) fn slot_start(
+        &self,
+        slot: Slot,
+        request_time_ns: u64,
+    ) -> Result<SlotStart, ProposerApiError> {
         let Some((since_slot_start, until_slot_start)) =
             calculate_slot_time_info(&self.chain_info, slot, request_time_ns)
         else {
@@ -573,20 +607,22 @@ impl<A: Api> ProposerApi<A> {
 
         if let Some(until_slot_start) = until_slot_start {
             info!("waiting until slot start t=0: {} ms", until_slot_start.as_millis());
-            sleep(until_slot_start).await;
-            return Ok(SlotTiming::OnTime);
+            return Ok(SlotStart::Ahead(until_slot_start));
         }
 
-        let Some(since_slot_start) = since_slot_start else { return Ok(SlotTiming::OnTime) };
+        let Some(since_slot_start) = since_slot_start else {
+            return Ok(SlotStart::Reached(SlotTiming::OnTime));
+        };
 
         evaluate_response_buffer(
             since_slot_start.as_millis() as u64,
             GET_PAYLOAD_REQUEST_CUTOFF_MS as u64,
             self.relay_config.get_payload_v1_response_buffer_ms,
         )
+        .map(SlotStart::Reached)
     }
 
-    async fn save_delivered_payload_info(
+    pub(super) fn save_delivered_payload_info(
         &self,
         slot: u64,
         payload: PayloadAndBlobs,
@@ -648,9 +684,22 @@ impl<A: Api> ProposerApi<A> {
     }
 }
 
-enum SlotTiming {
+pub(super) enum SlotTiming {
     OnTime,
     WithinResponseBuffer(ProposerApiError),
+}
+
+pub(super) enum SlotStart {
+    Ahead(Duration),
+    Reached(SlotTiming),
+}
+
+pub(super) struct SlotProposer {
+    pub head_slot: Slot,
+    pub public_key: BlsPublicKeyBytes,
+    pub fee_recipient: Address,
+    pub filtering: Filtering,
+    pub key: G1Point,
 }
 
 fn evaluate_response_buffer(
@@ -742,7 +791,7 @@ mod tests {
 }
 
 /// A delivered payload proves the caller signed the blinded block, so its ip is the proposer's.
-fn confirm_proposer_ip<A: Api>(proposer_api: &ProposerApi<A>, headers: &HeaderMap) {
+pub(super) fn confirm_proposer_ip<A: Api>(proposer_api: &ProposerApi<A>, headers: &HeaderMap) {
     if let Some(ip) = header_ip_addr(headers) {
         proposer_api.api_provider.on_proposer_confirmed(ip, header_uuid(headers, HEADER_API_KEY));
     }
