@@ -296,6 +296,20 @@ pub(super) async fn run_operator_connection(
                                         _ => tracing::info!(?operator_msg, operator = operator.name, "new operator message"),
                                     }
 
+                                    if forward &&
+                                        let OperatorMessage::Membership(m) = &operator_msg
+                                    {
+                                        let missing = pool.local_missing(&m.collateral_id);
+                                        if !missing.is_empty() {
+                                            tracing::warn!(
+                                                collateral_id = %String::from_utf8_lossy(&m.collateral_id),
+                                                ?missing,
+                                                operator = operator.name,
+                                                "accepted pool membership omits locally listed keys"
+                                            );
+                                        }
+                                    }
+
                                     if forward && promotion_mode.applies() {
                                         local_cache
                                             .update_pool_state(pool.pool_records(), pool.key_records(), |key| pool.is_bound(key));
@@ -383,6 +397,7 @@ pub(super) async fn run_operator_connection(
                     OperatorMetrics::collateral_pool(&id, "reports", pool.reports as f64);
                     OperatorMetrics::collateral_pool(&id, "members", pool.members as f64);
                     OperatorMetrics::collateral_pool(&id, "optimistic", pool.optimistic as f64);
+                    OperatorMetrics::collateral_pool(&id, "local_missing", pool.local_missing as f64);
                 }
             },
             _ = tokio::time::sleep_until(redial_deadline) => {

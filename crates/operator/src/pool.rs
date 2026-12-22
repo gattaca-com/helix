@@ -109,6 +109,8 @@ pub(crate) struct PoolObservation<'a> {
     pub reports: usize,
     pub members: usize,
     pub optimistic: usize,
+    /// Keys this instance lists for the pool that the accepted member set omits.
+    pub local_missing: usize,
 }
 
 pub(crate) struct PoolState {
@@ -237,6 +239,17 @@ impl PoolState {
             collateral_id: collateral_id.clone(),
             builder_pubkeys,
         })
+    }
+
+    /// Keys this instance lists for a pool that the accepted member set omits. Such a key is
+    /// unbound, so it is ineligible once pool state decides admission.
+    pub(crate) fn local_missing(&self, collateral_id: &[u8]) -> Vec<BlsPublicKeyBytes> {
+        let (Some(local), Some(pool)) =
+            (self.local_sets.get(collateral_id), self.pools.get(collateral_id))
+        else {
+            return Vec::new();
+        };
+        local.iter().filter(|key| !pool.members.contains(key)).copied().collect()
     }
 
     pub(crate) fn is_bound(&self, pubkey: &BlsPublicKeyBytes) -> bool {
@@ -409,6 +422,7 @@ impl PoolState {
             reports: pool.reports.len(),
             members: pool.members.len(),
             optimistic: pool.members.iter().filter(|key| self.is_optimistic(key)).count(),
+            local_missing: self.local_missing(collateral_id).len(),
         })
     }
 
@@ -642,6 +656,34 @@ mod tests {
         });
         assert!(matches!(conflict, Err(PoolError::BindingConflict { .. })));
         assert_eq!(state.binding[&k1], C1.to_vec());
+    }
+
+    /// A newer set from a peer may omit a key this instance still lists. The key leaves the pool
+    /// and is reported as missing until a set includes it again.
+    #[test]
+    fn local_keys_omitted_by_the_accepted_set_are_reported_missing() {
+        let [k1, k2] = [0; 2].map(|_| BlsPublicKeyBytes::random());
+        let local = |ts_ms| CollateralMembership {
+            ts_ms,
+            collateral_id: C1.to_vec(),
+            builder_pubkeys: vec![k1, k2],
+        };
+        let missing = |state: &PoolState| {
+            state.observe().find(|pool| pool.collateral_id == C1).map(|pool| pool.local_missing)
+        };
+        let mut state = state();
+        assert!(state.local_edit(&local(1)).is_none(), "first pass only records the local set");
+        apply(&mut state, &members(2, C1, &[k1, k2])).unwrap();
+        assert!(state.local_missing(C1).is_empty());
+        assert_eq!(missing(&state), Some(0));
+
+        apply(&mut state, &members(3, C1, &[k1])).unwrap();
+        assert_eq!(state.local_missing(C1), vec![k2]);
+        assert_eq!(missing(&state), Some(1));
+        assert!(state.local_edit(&local(4)).is_none(), "an unchanged local set publishes nothing");
+
+        apply(&mut state, &members(5, C1, &[k1, k2])).unwrap();
+        assert!(state.local_missing(C1).is_empty());
     }
 
     /// One conflicting pubkey rejects the whole set: a partial accept would store something the
