@@ -7,12 +7,12 @@ use std::{
 };
 
 use alloy_primitives::B256;
-use crossbeam_channel::{Receiver, Sender, unbounded};
 use flux::{spine::SpineAdapter, tile::Tile};
 use flux_network::{
     Network, Token,
     http::{HttpNetwork, HttpPool, RequestId},
 };
+use futures::FutureExt;
 use helix_common::{
     GetPayloadTrace, Route, RouterConfig,
     api_provider::header_ip_addr,
@@ -27,6 +27,7 @@ use helix_types::{ForkName, GetPayloadResponse, PayloadBidData, Slot};
 use http::{HeaderMap, StatusCode};
 use rustc_hash::FxHashSet;
 use ssz::Encode;
+use tokio::sync::oneshot::{Receiver, Sender, error::TryRecvError};
 use tracing::{Instrument, Span, error, field::Empty, info, info_span, warn};
 use url::Position;
 
@@ -46,8 +47,8 @@ use crate::{
         service::API_REQUEST_TIMEOUT,
     },
     auctioneer::{
-        DedupPayloadResult, GetPayloadResult, GetPayloadResultData, Reply, SignatureKey,
-        verify_signed_blinded_block_signature,
+        DedupPayloadResult, GetPayloadKind, GetPayloadResult, GetPayloadResultData,
+        SharedPayloadFut,
     },
     gossip::BroadcastGetPayloadParams,
     spine::messages::{GetPayloadAnswered, ProposerRequestKind},
@@ -61,11 +62,13 @@ const MAX_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 const PUBLISH_BLOCK_TIMEOUT: Duration = Duration::from_secs(4);
 const BEACON_RECONNECT_INTERVAL: Duration = Duration::from_millis(200);
 const RESENDS_AFTER_DISCONNECT: u8 = 1;
-const MAX_FETCHED_PER_TURN: usize = 32;
 
 struct Caller {
     responder: Responder,
     headers: HeaderMap,
+    version: ProposerApiVersion,
+    slot: Slot,
+    block_hash: B256,
     fork: ForkName,
     received: Instant,
     answered: GetPayloadAnswered,
@@ -77,9 +80,6 @@ impl Caller {
         self,
         server: &mut ApiServer,
         api: &ProposerApi<A>,
-        version: ProposerApiVersion,
-        slot: Slot,
-        block_hash: B256,
         answer: &DedupPayloadResult,
     ) {
         let response = match answer {
@@ -87,8 +87,8 @@ impl Caller {
             Err((status, message)) => {
                 api.report_payload_answered(self.answered, *status);
                 api.db.save_failed_get_payload(
-                    slot.into(),
-                    block_hash,
+                    self.slot.into(),
+                    self.block_hash,
                     message.clone(),
                     self.trace,
                 );
@@ -97,7 +97,7 @@ impl Caller {
         };
 
         confirm_proposer_ip(api, &self.headers);
-        if version == ProposerApiVersion::V2 {
+        if self.version == ProposerApiVersion::V2 {
             api.report_payload_answered(self.answered, StatusCode::ACCEPTED);
             return server.respond(self.responder, 202, &[], &[]);
         }
@@ -115,6 +115,25 @@ impl Caller {
             }
         }
     }
+
+    fn has_timed_out(&self, now: Instant) -> bool {
+        now.duration_since(self.received) >= API_REQUEST_TIMEOUT
+    }
+
+    fn time_out(self, server: &mut ApiServer) {
+        let source_ip = header_ip_addr(&self.headers).map(|ip| ip.to_string());
+        let path = match self.version {
+            ProposerApiVersion::V1 => Route::GetPayload.path(),
+            ProposerApiVersion::V2 => Route::GetPayloadV2.path(),
+        };
+        count_request_timeout(source_ip.as_deref().unwrap_or("unknown"), &path);
+        server.respond(self.responder, 408, &[], &[]);
+    }
+}
+
+struct Duplicate {
+    caller: Caller,
+    primary: SharedPayloadFut,
 }
 
 struct Publishing {
@@ -126,7 +145,7 @@ struct Publishing {
 }
 
 enum Stage {
-    Fetching { deadline: Instant },
+    Fetching { deadline: Instant, payload: Receiver<GetPayloadResult> },
     AwaitingSlotStart { at: Instant, fetched: Box<GetPayloadResultData> },
     Publishing(Box<Publishing>),
     Propagating { until: Instant, withheld: Option<ProposerApiError>, response: GetPayloadResponse },
@@ -134,16 +153,14 @@ enum Stage {
 }
 
 struct Delivery {
-    id: u64,
     version: ProposerApiVersion,
-    signature: SignatureKey,
     slot: Slot,
     block_hash: B256,
     proposer: SlotProposer,
     user_agent: Option<String>,
     trace: GetPayloadTrace,
-    callers: Vec<Caller>,
-    answer: Option<DedupPayloadResult>,
+    caller: Option<Caller>,
+    duplicates: Option<Sender<Arc<DedupPayloadResult>>>,
     stage: Stage,
     span: Span,
 }
@@ -155,10 +172,12 @@ impl Delivery {
         api: &ProposerApi<A>,
         answer: DedupPayloadResult,
     ) {
-        for caller in self.callers.drain(..) {
-            caller.answer(server, api, self.version, self.slot, self.block_hash, &answer);
+        if let Some(caller) = self.caller.take() {
+            caller.answer(server, api, &answer);
         }
-        self.answer = Some(answer);
+        if let Some(duplicates) = self.duplicates.take() {
+            let _ = duplicates.send(Arc::new(answer));
+        }
     }
 
     fn fail<A: Api>(
@@ -244,9 +263,7 @@ struct PayloadDeliveries<A: Api> {
     beacon_net: Network,
     beacon_nodes: Vec<BeaconNode>,
     deliveries: Vec<Delivery>,
-    next_id: u64,
-    fetched_tx: Sender<(u64, GetPayloadResult)>,
-    fetched_rx: Receiver<(u64, GetPayloadResult)>,
+    duplicates: Vec<Duplicate>,
 }
 
 impl<A: Api> PayloadDeliveries<A> {
@@ -258,22 +275,14 @@ impl<A: Api> PayloadDeliveries<A> {
             .iter()
             .filter_map(|client| BeaconNode::open(&mut beacon_net, client))
             .collect();
-        let (fetched_tx, fetched_rx) = unbounded();
-        Self {
-            api,
-            beacon_net,
-            beacon_nodes,
-            deliveries: Vec::new(),
-            next_id: 0,
-            fetched_tx,
-            fetched_rx,
-        }
+        Self { api, beacon_net, beacon_nodes, deliveries: Vec::new(), duplicates: Vec::new() }
     }
 
     fn drop_callers(&mut self, closed: &FxHashSet<Token>) {
         for delivery in &mut self.deliveries {
-            delivery.callers.retain(|caller| !closed.contains(&caller.responder.token));
+            delivery.caller.take_if(|caller| closed.contains(&caller.responder.token));
         }
+        self.duplicates.retain(|waiting| !closed.contains(&waiting.caller.responder.token));
     }
 
     fn on_request(
@@ -324,102 +333,120 @@ impl<A: Api> PayloadDeliveries<A> {
         let caller = Caller {
             responder: request.responder,
             headers: request.headers,
+            version,
+            slot: parsed.slot,
+            block_hash: parsed.block_hash,
             fork: parsed.fork,
             received: Instant::now(),
             answered: parsed.answered,
             trace: parsed.trace,
         };
-        let slot = parsed.slot;
-        let block_hash = parsed.block_hash;
-        let signature = parsed.signed_blinded_block.signature().serialize();
-
-        let checked =
-            self.api.slot_proposer(slot, block_hash, parsed.trace.receive).and_then(|proposer| {
-                let head_slot = proposer.head_slot;
-                self.deliveries.retain(|delivery| {
-                    !matches!(delivery.stage, Stage::Done) || delivery.slot > head_slot
-                });
-                let known = self
-                    .deliveries
-                    .iter()
-                    .position(|known| known.version == version && known.signature == signature);
-                if known.is_none() {
-                    verify_signed_blinded_block_signature(
+        let requested = self
+            .api
+            .slot_proposer(parsed.slot, parsed.block_hash, parsed.trace.receive)
+            .and_then(|proposer| {
+                let kind = self
+                    .api
+                    .auctioneer_handle
+                    .get_payload(
                         &self.api.chain_info,
-                        &parsed.signed_blinded_block,
+                        version,
                         &proposer.key,
-                    )?;
-                }
-                Ok((proposer, known))
+                        parsed.signed_blinded_block,
+                        parsed.trace,
+                    )
+                    .map_err(|_| {
+                        error!("failed sending request to worker");
+                        ProposerApiError::InternalServerError
+                    })?;
+                Ok((proposer, kind))
             });
-        let (proposer, known) = match checked {
-            Ok(checked) => checked,
+        match requested {
+            Ok((proposer, GetPayloadKind::Primary { rx, dedup_tx })) => {
+                self.deliveries.push(Delivery {
+                    version,
+                    slot: parsed.slot,
+                    block_hash: parsed.block_hash,
+                    proposer,
+                    user_agent: parsed.user_agent,
+                    trace: parsed.trace,
+                    caller: Some(caller),
+                    duplicates: Some(dedup_tx),
+                    stage: Stage::Fetching {
+                        deadline: Instant::now() + AUCTIONEER_RESPONSE_TIMEOUT,
+                        payload: rx,
+                    },
+                    span: span.clone(),
+                });
+            }
+            Ok((_, GetPayloadKind::Dedup(primary))) => {
+                info!("dedup get_payload, waiting for primary");
+                self.duplicates.push(Duplicate { caller, primary });
+            }
             Err(error) => {
                 let failed = Err((error.status_code(), error.to_string()));
-                return caller.answer(server, &self.api, version, slot, block_hash, &failed);
+                caller.answer(server, &self.api, &failed);
             }
-        };
-
-        if let Some(known) = known {
-            info!("dedup get_payload, waiting for primary");
-            let delivery = &mut self.deliveries[known];
-            return match &delivery.answer {
-                Some(answer) => caller.answer(server, &self.api, version, slot, block_hash, answer),
-                None => delivery.callers.push(caller),
-            };
         }
-
-        let mut trace = parsed.trace;
-        trace.signature_validated = utcnow_ns();
-        self.next_id += 1;
-        let reply = Reply::Tile { request: self.next_id, tx: self.fetched_tx.clone() };
-        let sent = self.api.auctioneer_handle.get_payload_reply(
-            block_hash,
-            parsed.signed_blinded_block,
-            trace,
-            reply,
-        );
-        if sent.is_err() {
-            error!("failed sending request to worker");
-            let error = ProposerApiError::InternalServerError;
-            let failed = Err((error.status_code(), error.to_string()));
-            return caller.answer(server, &self.api, version, slot, block_hash, &failed);
-        }
-
-        self.deliveries.push(Delivery {
-            id: self.next_id,
-            version,
-            signature,
-            slot,
-            block_hash,
-            proposer,
-            user_agent: parsed.user_agent,
-            trace,
-            callers: vec![caller],
-            answer: None,
-            stage: Stage::Fetching { deadline: Instant::now() + AUCTIONEER_RESPONSE_TIMEOUT },
-            span: span.clone(),
-        });
     }
 
     fn poll(&mut self, server: &mut ApiServer, now: Instant) -> bool {
         let fetched = self.take_fetched(server);
         let published = self.poll_beacon_nodes();
         let advanced = self.advance(server, now);
-        fetched || published || advanced
+        let answered = self.answer_duplicates(server);
+        let timed_out = self.time_out_callers(server, now);
+        fetched || published || advanced || answered || timed_out
+    }
+
+    fn answer_duplicates(&mut self, server: &mut ApiServer) -> bool {
+        let mut worked = false;
+        let mut index = 0;
+        while index < self.duplicates.len() {
+            let Some(outcome) = (&mut self.duplicates[index].primary).now_or_never() else {
+                index += 1;
+                continue;
+            };
+            let caller = self.duplicates.swap_remove(index).caller;
+            let answer = outcome.unwrap_or_else(|_| {
+                let message = "primary get_payload ended without a result".to_string();
+                Arc::new(Err((StatusCode::INTERNAL_SERVER_ERROR, message)))
+            });
+            caller.answer(server, &self.api, &answer);
+            worked = true;
+        }
+        worked
+    }
+
+    fn time_out_callers(&mut self, server: &mut ApiServer, now: Instant) -> bool {
+        let mut worked = false;
+        for delivery in &mut self.deliveries {
+            if let Some(caller) = delivery.caller.take_if(|caller| caller.has_timed_out(now)) {
+                caller.time_out(server);
+                worked = true;
+            }
+        }
+        for waiting in self.duplicates.extract_if(.., |waiting| waiting.caller.has_timed_out(now)) {
+            waiting.caller.time_out(server);
+            worked = true;
+        }
+        worked
     }
 
     fn take_fetched(&mut self, server: &mut ApiServer) -> bool {
         let mut worked = false;
-        for _ in 0..MAX_FETCHED_PER_TURN {
-            let Ok((id, result)) = self.fetched_rx.try_recv() else { break };
-            worked = true;
-            let Some(index) = self.deliveries.iter().position(|delivery| {
-                delivery.id == id && matches!(delivery.stage, Stage::Fetching { .. })
-            }) else {
-                continue;
-            };
+        for index in 0..self.deliveries.len() {
             let delivery = &mut self.deliveries[index];
+            let Stage::Fetching { payload, .. } = &mut delivery.stage else { continue };
+            let result = match payload.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Closed) => {
+                    error!("failed to receive payload response from auctioneer");
+                    Err(ProposerApiError::InternalServerError)
+                }
+            };
+            worked = true;
             let span = delivery.span.clone();
             let _entered = span.enter();
 
@@ -568,7 +595,7 @@ impl<A: Api> PayloadDeliveries<A> {
             let span = delivery.span.clone();
             let _entered = span.enter();
             match &delivery.stage {
-                Stage::Fetching { deadline } if now >= *deadline => {
+                Stage::Fetching { deadline, .. } if now >= *deadline => {
                     error!("timed out waiting for payload response from auctioneer");
                     delivery.fail(server, &self.api, &ProposerApiError::InternalServerError);
                 }
@@ -606,23 +633,7 @@ impl<A: Api> PayloadDeliveries<A> {
             worked = true;
         }
 
-        for delivery in &mut self.deliveries {
-            while let Some(waited_out) = delivery
-                .callers
-                .iter()
-                .position(|caller| now.duration_since(caller.received) >= API_REQUEST_TIMEOUT)
-            {
-                let caller = delivery.callers.swap_remove(waited_out);
-                let source_ip = header_ip_addr(&caller.headers).map(|ip| ip.to_string());
-                let path = match delivery.version {
-                    ProposerApiVersion::V1 => Route::GetPayload.path(),
-                    ProposerApiVersion::V2 => Route::GetPayloadV2.path(),
-                };
-                count_request_timeout(source_ip.as_deref().unwrap_or("unknown"), &path);
-                server.respond(caller.responder, 408, &[], &[]);
-                worked = true;
-            }
-        }
+        self.deliveries.retain(|delivery| !matches!(delivery.stage, Stage::Done));
         worked
     }
 

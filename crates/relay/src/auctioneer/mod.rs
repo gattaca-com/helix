@@ -25,8 +25,7 @@ pub use builder_identity::GloasBuilderIdentity;
 use flux::{spine::SpineProducers as _, tile::Tile};
 use flux_profiler::timed;
 use flux_utils::SharedVector;
-pub use handle::{AuctioneerHandle, DedupPayloadResult, GetPayloadKind};
-pub(crate) use handle::{SignatureKey, verify_signed_blinded_block_signature};
+pub use handle::{AuctioneerHandle, DedupPayloadResult, GetPayloadKind, SharedPayloadFut};
 use helix_common::{
     ForkKey, PayloadAttributesUpdate, RelayConfig,
     alerts::AlertManager,
@@ -528,7 +527,7 @@ impl State {
                         Some(PendingPayload { block_hash, blinded: *blinded, trace, res_tx });
                 } else {
                     // keep only one pending per slot
-                    res_tx.send(Err(ProposerApiError::GetPayloadAlreadyReceived));
+                    let _ = res_tx.send(Err(ProposerApiError::GetPayloadAlreadyReceived));
                 }
 
                 trace!("finished processing");
@@ -611,14 +610,14 @@ impl State {
                 Event::GetPayload { blinded, block_hash: new_block_hash, res_tx, .. },
             ) => {
                 if slot_ctx.bid_slot == blinded.slot() && *block_hash == new_block_hash {
-                    res_tx.send(Err(ProposerApiError::DeliveringPayload));
+                    let _ = res_tx.send(Err(ProposerApiError::DeliveringPayload));
                 } else {
                     warn!(
                         have =% block_hash,
                         received =% new_block_hash,
                         "received multiple get_payload requests"
                     );
-                    res_tx.send(Err(ProposerApiError::GetPayloadAlreadyReceived));
+                    let _ = res_tx.send(Err(ProposerApiError::GetPayloadAlreadyReceived));
                 }
             }
 
@@ -698,12 +697,12 @@ impl State {
             // get_payload unregistered
             (State::Slot { bid_slot, .. }, Event::GetPayload { res_tx, blinded, .. }) => {
                 if bid_slot.saturating_sub(Slot::from(1u64)) == blinded.slot() {
-                    res_tx.send(Err(ProposerApiError::RequestForPastSlot {
+                    let _ = res_tx.send(Err(ProposerApiError::RequestForPastSlot {
                         head_slot: blinded.slot(),
                         request_slot: blinded.slot(),
                     }));
                 } else {
-                    res_tx.send(Err(ProposerApiError::ProposerNotRegistered));
+                    let _ = res_tx.send(Err(ProposerApiError::ProposerNotRegistered));
                 }
             }
 

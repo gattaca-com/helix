@@ -14,7 +14,7 @@ use helix_types::{
 };
 use hyper::StatusCode;
 use tokio::sync::oneshot::{self, Receiver};
-use tracing::{Span, error, trace};
+use tracing::trace;
 
 use crate::{
     api::proposer::{ProposerApiError, get_payload::ProposerApiVersion},
@@ -26,12 +26,12 @@ use crate::{
 };
 
 /// 96-byte BLS signature used as dedup key for get_payload.
-pub(crate) type SignatureKey = [u8; 96];
+type SignatureKey = [u8; 96];
 
 /// What dedup waiters get from the primary: the response, or its error's status and message,
 /// since `ProposerApiError` is not `Clone`.
 pub type DedupPayloadResult = Result<GetPayloadResponse, (StatusCode, String)>;
-type SharedPayloadFut = Shared<Receiver<Arc<DedupPayloadResult>>>;
+pub type SharedPayloadFut = Shared<Receiver<Arc<DedupPayloadResult>>>;
 //Shared<Pin<Box<dyn Future<Output = Arc<DedupPayloadResult>> + Send + 'static>>>;
 
 pub enum GetPayloadKind {
@@ -167,7 +167,21 @@ impl AuctioneerHandle {
                 Ok(GetPayloadKind::Dedup(entry.get().clone()))
             }
             dashmap::mapref::entry::Entry::Vacant(entry) => {
-                self.get_payload_reply(block_hash, blinded_block, trace, Reply::Task(res_tx))?;
+                tracing::trace!("sending to auctioneer");
+                if self
+                    .auctioneer
+                    .try_send(Event::GetPayload {
+                        block_hash,
+                        blinded: Box::new(blinded_block),
+                        trace,
+                        res_tx,
+                        span: tracing::Span::current(),
+                    })
+                    .is_err()
+                {
+                    tracing::error!("failed to send get_payload to auctioneer");
+                    return Err(ChannelFull);
+                }
 
                 // Shared future for dedup callers. Primary caller completes it via dedup_tx.
                 let (dedup_tx, dedup_rx) = oneshot::channel::<Arc<DedupPayloadResult>>();
@@ -175,28 +189,6 @@ impl AuctioneerHandle {
                 Ok(GetPayloadKind::Primary { rx, dedup_tx })
             }
         }
-    }
-
-    pub fn get_payload_reply(
-        &self,
-        block_hash: B256,
-        blinded_block: SignedBlindedBeaconBlock,
-        trace: GetPayloadTrace,
-        res_tx: Reply<GetPayloadResult>,
-    ) -> Result<(), ChannelFull> {
-        trace!("sending to auctioneer");
-        self.auctioneer
-            .try_send(Event::GetPayload {
-                block_hash,
-                blinded: Box::new(blinded_block),
-                trace,
-                res_tx,
-                span: Span::current(),
-            })
-            .map_err(|_| {
-                error!("failed to send get_payload to auctioneer");
-                ChannelFull
-            })
     }
 
     pub fn clear_inflight_payloads(&self) {
@@ -216,7 +208,7 @@ impl AuctioneerHandle {
 
 pub struct ChannelFull;
 
-pub(crate) fn verify_signed_blinded_block_signature(
+fn verify_signed_blinded_block_signature(
     chain_info: &ChainInfo,
     signed_blinded_beacon_block: &SignedBlindedBeaconBlock,
     proposer_key: &G1Point,

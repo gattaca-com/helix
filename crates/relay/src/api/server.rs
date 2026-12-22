@@ -115,7 +115,8 @@ impl ApiServer {
         let mut net = Network::default();
         // A load balancer keeps idle connections open for reuse; closing one under it
         // loses the request it sends next.
-        let mut http = HttpNetwork::default().with_name(name).without_idle_timeout();
+        let mut http =
+            HttpNetwork::default().with_name(name).without_idle_timeout().with_chunked_requests();
         for addr in addrs {
             http.listen(&mut net, *addr)
                 .unwrap_or_else(|e| panic!("failed to bind the {name} API on {addr}: {e}"));

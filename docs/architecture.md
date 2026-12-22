@@ -275,14 +275,15 @@ stay on the API server until traffic is switched over.
 
 - `POST /eth/v1/builder/blinded_blocks` and `POST /eth/v2/builder/blinded_blocks`:
   the signed block is checked here and asked of the Auctioneer over the `event`
-  channel. The payload comes back on `payload_replies`, and the tile publishes the
-  block to the beacon nodes over Flux's pooled HTTP and answers the proposer.
-  Requests carrying one signed block share one delivery. The gossip to peer relays
+  channel. The payload comes back on a oneshot, and the tile publishes the block to
+  the beacon nodes over Flux's pooled HTTP and answers the proposer. Requests
+  carrying one signed block share one delivery, also with the ones served on tokio
+  (the API server's and those gossiped by peer relays). The gossip to peer relays
   and the database writes are handed to tokio, and nothing waits on them.
 
 ```
 Proposers ===[HTTP]==> this --[event crossbeam]------------> Auctioneer
-                            <--[payload_replies crossbeam]--
+                            <--[oneshot]--------------------
                             ===[HTTP]==> Beacon nodes (publish block)
 ```
 
