@@ -26,7 +26,7 @@ use tracing::{debug, error, info_span};
 
 use super::{
     CONSENSUS_VERSION_HEADER, ProposerApi, ProposerApiError,
-    get_header::{SignedBidCache, TimeoutGuard},
+    get_header::{LastGossipedPayload, SignedBidCache, TimeoutGuard},
 };
 use crate::{
     HelixSpine,
@@ -99,6 +99,7 @@ pub struct ProposerApiTile<A: Api> {
     bids_tx: Sender<(u64, GetHeaderResult)>,
     bids_rx: Receiver<(u64, GetHeaderResult)>,
     signed: SignedBidCache,
+    gossiped: LastGossipedPayload,
 }
 
 impl<A: Api> ProposerApiTile<A> {
@@ -132,6 +133,7 @@ impl<A: Api> ProposerApiTile<A> {
             bids_tx,
             bids_rx,
             signed: SignedBidCache::default(),
+            gossiped: LastGossipedPayload::default(),
         }
     }
 
@@ -337,6 +339,7 @@ impl<A: Api> ProposerApiTile<A> {
                 pending.ip_addr,
                 pending.peer,
                 Some(&mut self.signed),
+                Some(&mut self.gossiped),
             );
             match pending.encoding {
                 Encoding::Json => match serde_json::to_vec(&signed_bid) {

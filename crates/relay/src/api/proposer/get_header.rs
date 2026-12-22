@@ -164,6 +164,7 @@ impl<A: Api> ProposerApi<A> {
         ip_addr: Option<IpAddr>,
         peer: SocketAddr,
         signed: Option<&mut SignedBidCache>,
+        gossiped: Option<&mut LastGossipedPayload>,
     ) -> (GetHeaderResponse, ForkName) {
         let now_ns = utcnow_ns();
         trace.best_bid_fetched = now_ns;
@@ -219,23 +220,26 @@ impl<A: Api> ProposerApi<A> {
         if self.relay_config.gossip_payload_on_header && is_mev_boost {
             let ip_gate =
                 ip_addr.map(|ip| self.ip_tracker.increment(params.slot, &ip)).unwrap_or_default();
-            let proposer_api = self.clone();
-            spawn_tracked!(
-                async move {
-                    info!("gossiping payload");
-                    proposer_api
-                        .gossip_payload(
-                            params.slot.into(),
-                            &params.pubkey,
-                            Cow::Owned(payload_and_blobs),
-                            fork,
-                            Cow::Owned(bid_data),
-                            ip_gate < proposer_api.relay_config.ip_frequency_threshold,
-                        )
-                        .await;
-                }
-                .in_current_span()
-            );
+            let operator_share = ip_gate < self.relay_config.ip_frequency_threshold;
+            if gossiped.is_none_or(|last| last.record_unless_sent(bid_block_hash, operator_share)) {
+                let proposer_api = self.clone();
+                spawn_tracked!(
+                    async move {
+                        info!("gossiping payload");
+                        proposer_api
+                            .gossip_payload(
+                                params.slot.into(),
+                                &params.pubkey,
+                                Cow::Owned(payload_and_blobs),
+                                fork,
+                                Cow::Owned(bid_data),
+                                operator_share,
+                            )
+                            .await;
+                    }
+                    .in_current_span()
+                );
+            }
         }
 
         info!(block_hash =% bid_block_hash, ?value, "delivering bid");
@@ -353,6 +357,7 @@ impl<A: Api> ProposerApi<A> {
             ip_addr,
             peer,
             None,
+            None,
         );
 
         timing_guard.done_fetch = true;
@@ -404,6 +409,24 @@ impl SignedBidCache {
                 signed
             }
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LastGossipedPayload {
+    block_hash: Option<B256>,
+    shared_with_operators: bool,
+}
+
+impl LastGossipedPayload {
+    fn record_unless_sent(&mut self, block_hash: B256, share_with_operators: bool) -> bool {
+        let sent = self.block_hash == Some(block_hash) &&
+            (self.shared_with_operators || !share_with_operators);
+        if !sent {
+            self.block_hash = Some(block_hash);
+            self.shared_with_operators = share_with_operators;
+        }
+        !sent
     }
 }
 
