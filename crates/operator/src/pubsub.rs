@@ -341,13 +341,35 @@ pub(super) async fn run_operator_connection(
                     }
                     NetBehaviourEvent::Ping(_) => {}
                 }
-                SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                    if peers.contains_key(&peer_id) {
+                SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                    if let Some(operator) = peers.get(&peer_id) {
                         connected_peers.insert(peer_id);
+                        tracing::info!(
+                            operator = operator.name,
+                            address = %endpoint.get_remote_address(),
+                            outbound = endpoint.is_dialer(),
+                            "operator connected"
+                        );
                     }
                 }
-                SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
                     connected_peers.remove(&peer_id);
+                    if let Some(operator) = peers.get(&peer_id) {
+                        tracing::warn!(operator = operator.name, ?cause, "operator disconnected");
+                    }
+                }
+                SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                    // A dial that completes after the same peer connected inbound is denied by
+                    // the one-connection-per-peer limit. The peer is connected, so stay quiet.
+                    if peer_id.is_none_or(|peer| !connected_peers.contains(&peer)) {
+                        tracing::warn!(
+                            operator = peer_id
+                                .and_then(|peer| peers.get(&peer))
+                                .map_or("unknown", |o| o.name.as_str()),
+                            ?error,
+                            "failed to connect to operator"
+                        );
+                    }
                 }
                 _ => {},
             },
