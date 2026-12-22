@@ -65,6 +65,7 @@ pub(crate) struct Inbound {
     pub headers: HeaderMap,
     /// The path's parameter segments, `/`-separated.
     pub params: String,
+    pub body: Vec<u8>,
     pub responder: Responder,
 }
 
@@ -200,6 +201,7 @@ impl ApiServer {
                         received_ns,
                         headers,
                         params: params.to_owned(),
+                        body: request.body.to_vec(),
                         responder,
                     });
                     return;

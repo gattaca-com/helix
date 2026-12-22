@@ -263,6 +263,29 @@ Proposers ===[HTTP]==> this --[event crossbeam]----------> Auctioneer
 Housekeeper --[spine: SlotMsg]--> this (head slot and next duty, kept locally)
 ```
 
+#### 10b. get_payload tile (:GET_PAYLOAD_TILE_PORT)
+
+**Spawned by**: `spine.start` via `attach_tile`, when `get_payload_tile_port` is set
+**Runs on**: Flux tile thread, pinned to `cores.get_payload` (required with `get_payload_tile_port`)
+**File**: `api/proposer/payload_tile.rs`, `api/server.rs`
+
+Serves `get_payload` without tokio and on a core of its own, so that neither a
+backlog of runtime tasks nor a burst of `get_header` answers delays it. The routes
+stay on the API server until traffic is switched over.
+
+- `POST /eth/v1/builder/blinded_blocks` and `POST /eth/v2/builder/blinded_blocks`:
+  the signed block is checked here and asked of the Auctioneer over the `event`
+  channel. The payload comes back on `payload_replies`, and the tile publishes the
+  block to the beacon nodes over Flux's pooled HTTP and answers the proposer.
+  Requests carrying one signed block share one delivery. The gossip to peer relays
+  and the database writes are handed to tokio, and nothing waits on them.
+
+```
+Proposers ===[HTTP]==> this --[event crossbeam]------------> Auctioneer
+                            <--[payload_replies crossbeam]--
+                            ===[HTTP]==> Beacon nodes (publish block)
+```
+
 #### 11. Admin Server (:4050)
 
 **Spawned by**: `start_admin_service`

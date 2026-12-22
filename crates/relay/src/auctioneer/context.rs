@@ -318,7 +318,7 @@ impl<B: BidAdjustor> Context<B> {
     pub fn on_new_slot(&mut self, bid_slot: Slot, producers: &mut HelixSpineProducers) {
         self.bid_slot = bid_slot;
         if let Some(pending) = self.pending_payload.take() {
-            let _ = pending
+            pending
                 .res_tx
                 .send(Err(crate::api::proposer::ProposerApiError::NoExecutionPayloadFound));
         }

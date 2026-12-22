@@ -541,7 +541,7 @@ pub struct PendingPayload {
     pub block_hash: B256,
     pub blinded: SignedBlindedBeaconBlock,
     pub trace: GetPayloadTrace,
-    pub res_tx: oneshot::Sender<GetPayloadResult>,
+    pub res_tx: Reply<GetPayloadResult>,
 }
 
 impl SlotData {
@@ -626,7 +626,7 @@ pub enum Event {
         block_hash: B256,
         blinded: Box<SignedBlindedBeaconBlock>,
         trace: GetPayloadTrace,
-        res_tx: oneshot::Sender<GetPayloadResult>,
+        res_tx: Reply<GetPayloadResult>,
         span: tracing::Span,
     },
     GossipPayload(BroadcastPayloadParams),

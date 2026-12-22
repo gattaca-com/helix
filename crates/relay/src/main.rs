@@ -27,7 +27,7 @@ use helix_operator::spawn_operator_connection;
 use helix_relay::{
     Api, Auctioneer, AuctioneerHandle, BidSorter, BidSubmissionTcpListener, BlockMergeResponse,
     BlockMergingTile, BroadcastPayloadParams, DbHandle, DecoderTile, DefaultBidAdjustor,
-    FutureBidSubmissionResult, GloasBuilderIdentity, GossipToken, GossipedMessage,
+    FutureBidSubmissionResult, GetPayloadTile, GloasBuilderIdentity, GossipToken, GossipedMessage,
     GrpcGossiperClientManager, HelixSpine, HelixSpineConfig, HousekeeperTile, Lane,
     NewTcpBidSubmission, ProposerApi, ProposerApiTile, RegWorkerHandle, RegistrationTile,
     RelayConfigExt, RelayNetworkManager, Simulators, SlotUpdate, SubmissionDataWithSpan,
@@ -303,6 +303,19 @@ async fn run(
             gossip_sender,
             gossip_receiver,
         );
+
+        if let Some(port) = config.get_payload_tile_port {
+            let tile = GetPayloadTile::new(
+                &config.bind_addrs(port),
+                &config.router_config,
+                proposer_api.clone(),
+            );
+            let core = config
+                .cores
+                .get_payload
+                .expect("cores.get_payload must be set when get_payload_tile_port is set");
+            attach_tile(tile, spine, config.cores.tile(core));
+        }
 
         if let Some(port) = config.api_tile_port {
             let tile = ProposerApiTile::new(

@@ -4,7 +4,6 @@ use helix_types::{
     BeaconBlockBodyFulu, BeaconBlockFulu, GetPayloadResponse, PayloadAndBlobs, PayloadBidData,
     SignedBeaconBlock, SignedBeaconBlockFulu, SignedBlindedBeaconBlock, VersionedSignedProposal,
 };
-use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use crate::{
@@ -12,7 +11,9 @@ use crate::{
     auctioneer::{
         bid_adjustor::BidAdjustor,
         context::Context,
-        types::{GetPayloadResult, GetPayloadResultData, PayloadEntry, PendingPayload, SlotData},
+        types::{
+            GetPayloadResult, GetPayloadResultData, PayloadEntry, PendingPayload, Reply, SlotData,
+        },
     },
     gossip::BroadcastPayloadParams,
 };
@@ -45,7 +46,7 @@ impl<B: BidAdjustor> Context<B> {
         local: PayloadAndBlobs,
         blinded: SignedBlindedBeaconBlock,
         trace: GetPayloadTrace,
-        res_tx: oneshot::Sender<GetPayloadResult>,
+        res_tx: Reply<GetPayloadResult>,
         slot_data: &SlotData,
         bid: PayloadBidData,
     ) -> Option<B256> {
@@ -67,7 +68,7 @@ impl<B: BidAdjustor> Context<B> {
             Err(err) => (Err(err), None),
         };
 
-        let _ = res_tx.send(res);
+        res_tx.send(res);
 
         maybe_block_hash
     }

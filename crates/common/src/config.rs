@@ -81,6 +81,8 @@ pub struct RelayConfig {
     /// stay on `api_port` too; unset, the tile does not start.
     #[serde(default)]
     pub api_tile_port: Option<u16>,
+    #[serde(default)]
+    pub get_payload_tile_port: Option<u16>,
     #[serde(default = "default_bind_ips")]
     pub bind_ips: Vec<IpAddr>,
     #[serde(default = "default_usize::<512>")]
@@ -186,6 +188,7 @@ impl RelayConfig {
                 housekeeper: None,
                 simulator: None,
                 proposer_api: None,
+                get_payload: None,
                 busy_spin: true,
             },
             gossip_payload_on_header: false,
@@ -193,6 +196,7 @@ impl RelayConfig {
             api_port: 4040,
             tcp_port: 4041,
             api_tile_port: None,
+            get_payload_tile_port: None,
             bind_ips: default_bind_ips(),
             tcp_max_connections: 512,
             udp_top_bid_enabled: false,
@@ -268,6 +272,8 @@ pub struct CoresConfig {
     /// Core for the tile serving the proposer API on `api_tile_port`; required with it.
     #[serde(default)]
     pub proposer_api: Option<usize>,
+    #[serde(default)]
+    pub get_payload: Option<usize>,
     #[serde(default = "default_bool::<true>")]
     pub busy_spin: bool,
 }
