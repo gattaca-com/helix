@@ -44,7 +44,7 @@ use crate::{
     gossip::GrpcGossiperClientManager,
     registration::RegWorkerHandle,
     spine::messages::{
-        GetHeaderServed, GetHeaderTimedOut, GetPayloadAnswered, ProposerRegistered,
+        GetHeaderServed, GetHeaderTimedOut, GetPayloadAnswered, PayloadUpdate, ProposerRegistered,
         ProposerRequest, ProposerRequestKind, RegistrationsAnswered,
     },
 };
@@ -71,6 +71,7 @@ pub struct ProposerApi<A: Api> {
     pub header_timed_out: Arc<StandaloneProducer<GetHeaderTimedOut>>,
     pub proposer_request: Arc<StandaloneProducer<ProposerRequest>>,
     pub payload_answered: Arc<StandaloneProducer<GetPayloadAnswered>>,
+    pub payload_updates: Arc<StandaloneProducer<PayloadUpdate>>,
     pub registrations_answered: Arc<StandaloneProducer<RegistrationsAnswered>>,
     pub proposer_registered: Arc<StandaloneProducer<ProposerRegistered>>,
 }
@@ -95,6 +96,7 @@ impl<A: Api> ProposerApi<A> {
         header_timed_out: StandaloneProducer<GetHeaderTimedOut>,
         proposer_request: StandaloneProducer<ProposerRequest>,
         payload_answered: StandaloneProducer<GetPayloadAnswered>,
+        payload_updates: StandaloneProducer<PayloadUpdate>,
         registrations_answered: StandaloneProducer<RegistrationsAnswered>,
         proposer_registered: StandaloneProducer<ProposerRegistered>,
     ) -> Self {
@@ -118,6 +120,7 @@ impl<A: Api> ProposerApi<A> {
             header_timed_out: Arc::new(header_timed_out),
             proposer_request: Arc::new(proposer_request),
             payload_answered: Arc::new(payload_answered),
+            payload_updates: Arc::new(payload_updates),
             registrations_answered: Arc::new(registrations_answered),
             proposer_registered: Arc::new(proposer_registered),
         }

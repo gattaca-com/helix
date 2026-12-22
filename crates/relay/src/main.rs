@@ -254,6 +254,8 @@ async fn run(
             spine.spine.standalone_producer_for(TileName::from_str_truncate("ProposerApi"));
         let payload_answered =
             spine.spine.standalone_producer_for(TileName::from_str_truncate("ProposerApi"));
+        let payload_updates =
+            spine.spine.standalone_producer_for(TileName::from_str_truncate("ProposerApi"));
         let registrations_answered =
             spine.spine.standalone_producer_for(TileName::from_str_truncate("ProposerApi"));
         let proposer_registered =
@@ -279,6 +281,7 @@ async fn run(
             header_timed_out,
             proposer_request,
             payload_answered,
+            payload_updates,
             registrations_answered,
             proposer_registered,
         ));

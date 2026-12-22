@@ -1,4 +1,4 @@
-use std::{borrow::Cow, str::FromStr, sync::Arc, time::Duration};
+use std::{str::FromStr, sync::Arc, time::Duration};
 
 use alloy_primitives::{Address, B256};
 use axum::{Extension, http::HeaderMap, response::IntoResponse};
@@ -16,9 +16,9 @@ use helix_common::{
 };
 use helix_database::types::SavePayloadParams;
 use helix_types::{
-    BlsPublicKeyBytes, ExecPayload, ForkName, G1Point, GetPayloadResponse, Payload,
-    PayloadAndBlobs, PayloadBidData, SignedBlindedBeaconBlock, SignedBlindedBeaconBlockFulu, Slot,
-    SlotClockTrait,
+    BlsPublicKeyBytes, ExecPayload, ForkName, G1Point, GetPayloadResponse, OperatorMessage,
+    Payload, PayloadAndBlobs, PayloadBidData, SignedBlindedBeaconBlock,
+    SignedBlindedBeaconBlockFulu, Slot, SlotClockTrait,
 };
 use http::{HeaderValue, StatusCode, header::CONTENT_TYPE};
 use ssz::{Decode, Encode};
@@ -35,7 +35,11 @@ use crate::{
     },
     auctioneer::{GetPayloadKind, GetPayloadResultData},
     gossip::{BroadcastGetPayloadParams, BroadcastPayloadParams},
-    spine::messages::{GetHeaderServed, GetPayloadAnswered, ProposerRequestKind},
+    spine::messages::{
+        GetHeaderServed, GetPayloadAnswered, PayloadFetched, PayloadGossipCause,
+        PayloadGossipQueued, PayloadGossipStarted, PayloadPublishFinished, PayloadPublishOutcome,
+        PayloadPublishStarted, PayloadUpdate, ProposerRequestKind,
+    },
 };
 
 const GET_PAYLOAD_REQUEST_CUTOFF_MS: i64 = 4000;
@@ -200,7 +204,13 @@ impl<A: Api> ProposerApi<A> {
 
         let response_encoding = Encoding::from_accept(&headers);
         let result = proposer_api
-            ._get_payload(signed_blinded_block, &mut trace, user_agent, ProposerApiVersion::V1)
+            ._get_payload(
+                signed_blinded_block,
+                &mut trace,
+                user_agent,
+                ProposerApiVersion::V1,
+                request_id,
+            )
             .await;
         proposer_api.report_payload_answered(
             answered,
@@ -279,7 +289,13 @@ impl<A: Api> ProposerApi<A> {
             .await;
 
         let result = proposer_api
-            ._get_payload(signed_blinded_block, &mut trace, user_agent, ProposerApiVersion::V2)
+            ._get_payload(
+                signed_blinded_block,
+                &mut trace,
+                user_agent,
+                ProposerApiVersion::V2,
+                request_id,
+            )
             .await;
         proposer_api.report_payload_answered(
             answered,
@@ -345,7 +361,18 @@ impl<A: Api> ProposerApi<A> {
         slot: Slot,
         block_hash: B256,
         bid: &PayloadBidData,
+        request_id: Uuid,
     ) -> PublishOutcome {
+        let outcome = match &published {
+            Ok(()) => PayloadPublishOutcome::Published,
+            Err(err) if err.is_block_content_error() => PayloadPublishOutcome::Rejected,
+            Err(_) => PayloadPublishOutcome::Unconfirmed,
+        };
+        self.report_payload_update(PayloadUpdate::PublishFinished(PayloadPublishFinished {
+            request_id,
+            outcome,
+            ..Default::default()
+        }));
         let Err(err) = published else { return PublishOutcome::Success };
         error!(%err, "error publishing block");
         BEACON_BLOCK_PUBLISH_FAILURES.inc();
@@ -371,6 +398,7 @@ impl<A: Api> ProposerApi<A> {
         trace: &mut GetPayloadTrace,
         user_agent: Option<String>,
         api_version: ProposerApiVersion,
+        request_id: Uuid,
     ) -> Result<GetPayloadResponse, ProposerApiError> {
         let block_hash = signed_blinded_block
             .message()
@@ -439,6 +467,11 @@ impl<A: Api> ProposerApi<A> {
         *trace = new_trace;
         info!("found payload for blinded signed block");
         trace.payload_fetched = utcnow_ns();
+        self.report_payload_update(PayloadUpdate::Fetched(PayloadFetched {
+            request_id,
+            slot: slot.as_u64(),
+            block_hash,
+        }));
 
         // Handle early/late requests
         let slot_timing =
@@ -465,22 +498,15 @@ impl<A: Api> ProposerApi<A> {
         // Spawned before the publish task: tokio runs a worker's most recently spawned task
         // next, so the publish starts on this worker as soon as this task yields, and the gossip
         // goes to the run queue where an idle worker can take it.
-        let gossip_api = self.clone();
-        let gossip_slot = to_publish.signed_block.slot();
-        let gossip_payload = to_proposer.data.clone();
-        let gossip_bid = bid.clone();
-        spawn_tracked!(async move {
-            gossip_api
-                .gossip_payload(
-                    gossip_slot,
-                    &proposer_public_key,
-                    Cow::Owned(gossip_payload),
-                    fork,
-                    Cow::Owned(gossip_bid),
-                    true,
-                )
-                .await;
-        });
+        self.spawn_payload_gossip(
+            PayloadGossipCause::GetPayload,
+            to_publish.signed_block.slot(),
+            proposer_public_key,
+            to_proposer.data.clone(),
+            fork,
+            bid.clone(),
+            true,
+        );
 
         trace.gossiped = utcnow_ns();
 
@@ -489,6 +515,9 @@ impl<A: Api> ProposerApi<A> {
         let payload_clone = to_proposer.data.clone();
 
         let handle = spawn_tracked!(async move {
+            self_clone.report_payload_update(PayloadUpdate::PublishStarted(
+                PayloadPublishStarted { request_id },
+            ));
             let published = self_clone
                 .multi_beacon_client
                 .publish_block(
@@ -497,7 +526,8 @@ impl<A: Api> ProposerApi<A> {
                     fork,
                 )
                 .await;
-            let publish_outcome = self_clone.on_block_published(published, slot, block_hash, &bid);
+            let publish_outcome =
+                self_clone.on_block_published(published, slot, block_hash, &bid, request_id);
 
             trace_clone.beacon_client_broadcast = utcnow_ns();
 
@@ -649,38 +679,59 @@ impl<A: Api> ProposerApi<A> {
         self.db.save_delivered_payload(params);
     }
 
-    pub(crate) async fn gossip_payload(
-        &self,
+    pub(super) fn report_payload_update(&self, update: PayloadUpdate) {
+        self.payload_updates.produce_with_ingestion(update, IngestionTime::now());
+    }
+
+    pub(super) fn spawn_payload_gossip(
+        self: &Arc<Self>,
+        cause: PayloadGossipCause,
         bid_slot: Slot,
-        proposer_public_key: &BlsPublicKeyBytes,
-        execution_payload: Cow<'_, PayloadAndBlobs>,
+        proposer_public_key: BlsPublicKeyBytes,
+        execution_payload: PayloadAndBlobs,
         fork_name: ForkName,
-        bid: Cow<'_, PayloadBidData>,
+        bid: PayloadBidData,
         operator_share: bool,
     ) {
-        let params = BroadcastPayloadParams::to_proto(
-            &execution_payload,
-            bid_slot.as_u64(),
-            proposer_public_key,
-            fork_name,
-            &bid,
-        );
-        self.gossiper.broadcast_payload(params).await;
+        let gossip_id = Uuid::new_v4();
+        self.report_payload_update(PayloadUpdate::GossipQueued(PayloadGossipQueued {
+            gossip_id,
+            slot: bid_slot.as_u64(),
+            block_hash: execution_payload.execution_payload.block_hash,
+            cause,
+            ..Default::default()
+        }));
 
-        if let Some(operator_pubsub) = self.operator_api.as_ref() &&
-            operator_share &&
-            let Err(e) = operator_pubsub
-                .send(helix_types::OperatorMessage::Payload(Payload {
-                    ts_ms: utcnow_ms(),
-                    slot: bid_slot.as_u64(),
-                    execution_payload: execution_payload.into_owned(),
-                    proposer_pub_key: *proposer_public_key,
-                    bid_data: bid.into_owned(),
-                }))
-                .await
-        {
-            tracing::warn!(?e, "failed to send payload on operator api");
-        };
+        let api = self.clone();
+        spawn_tracked!(async move {
+            info!("gossiping payload");
+            api.report_payload_update(PayloadUpdate::GossipStarted(PayloadGossipStarted {
+                gossip_id,
+            }));
+            let params = BroadcastPayloadParams::to_proto(
+                &execution_payload,
+                bid_slot.as_u64(),
+                &proposer_public_key,
+                fork_name,
+                &bid,
+            );
+            api.gossiper.broadcast_payload(params, gossip_id, &api.payload_updates).await;
+
+            if let Some(operator_pubsub) = api.operator_api.as_ref() &&
+                operator_share &&
+                let Err(e) = operator_pubsub
+                    .send(OperatorMessage::Payload(Payload {
+                        ts_ms: utcnow_ms(),
+                        slot: bid_slot.as_u64(),
+                        execution_payload,
+                        proposer_pub_key: proposer_public_key,
+                        bid_data: bid,
+                    }))
+                    .await
+            {
+                warn!(?e, "failed to send payload on operator api");
+            };
+        });
     }
 }
 

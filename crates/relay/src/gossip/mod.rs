@@ -41,6 +41,7 @@ pub async fn process_gossip_messages<A: Api>(
                             &mut trace,
                             None,
                             ProposerApiVersion::V1,
+                            payload.request_id,
                         )
                         .await
                     {

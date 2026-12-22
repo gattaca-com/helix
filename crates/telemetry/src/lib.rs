@@ -447,6 +447,119 @@ versioned_telemetry!(GetPayloadAnswered, persist = "Helix.Payload.Answered" =>
     }
 );
 
+versioned_telemetry!(PayloadFetched, persist = "Helix.Payload.Fetched" =>
+    #[derive(Default)]
+    #[type_hash_lock(hash = 7947807318053479444)]
+    PayloadFetchedV1 {
+        pub request_id: Uuid,
+        pub slot: u64,
+        pub block_hash: B256,
+    }
+);
+
+versioned_telemetry!(PayloadPublishStarted, persist = "Helix.Payload.PublishStarted" =>
+    #[derive(Default)]
+    #[type_hash_lock(hash = 12228525602487311116)]
+    PayloadPublishStartedV1 {
+        pub request_id: Uuid,
+    }
+);
+
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    TypeHash,
+    ByteStable,
+    TelemetrySchema,
+)]
+#[byte_stable(crate = "::flux_versioned_types::byte_stable")]
+pub enum PayloadPublishOutcome {
+    #[default]
+    Published = 0,
+    Unconfirmed = 1,
+    Rejected = 2,
+}
+
+versioned_telemetry!(PayloadPublishFinished, persist = "Helix.Payload.PublishFinished" =>
+    #[derive(Default)]
+    #[type_hash_lock(hash = 10830132827589425912)]
+    PayloadPublishFinishedV1 {
+        pub request_id: Uuid,
+        pub outcome: PayloadPublishOutcome,
+        pub _pad: [u8; 7],
+    }
+);
+
+#[repr(u8)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    TypeHash,
+    ByteStable,
+    TelemetrySchema,
+)]
+#[byte_stable(crate = "::flux_versioned_types::byte_stable")]
+pub enum PayloadGossipCause {
+    #[default]
+    GetHeader = 0,
+    GetPayload = 1,
+}
+
+versioned_telemetry!(PayloadGossipQueued, persist = "Helix.Payload.GossipQueued" =>
+    #[derive(Default)]
+    #[type_hash_lock(hash = 4486800326228281112)]
+    PayloadGossipQueuedV1 {
+        pub gossip_id: Uuid,
+        pub slot: u64,
+        pub block_hash: B256,
+        pub cause: PayloadGossipCause,
+        pub _pad: [u8; 7],
+    }
+);
+
+versioned_telemetry!(PayloadGossipStarted, persist = "Helix.Payload.GossipStarted" =>
+    #[derive(Default)]
+    #[type_hash_lock(hash = 4880141804118083311)]
+    PayloadGossipStartedV1 {
+        pub gossip_id: Uuid,
+    }
+);
+
+versioned_telemetry!(PayloadGossipSent, persist = "Helix.Payload.GossipSent" =>
+    #[derive(Default)]
+    #[type_hash_lock(hash = 4983726297344616258)]
+    PayloadGossipSentV1 {
+        pub gossip_id: Uuid,
+        pub peer: ArrayStr<40>,
+        pub is_success: bool,
+        pub _pad: [u8; 7],
+    }
+);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, VersionedLeaves, TypeHash)]
+pub enum PayloadUpdate {
+    Fetched(PayloadFetched),
+    PublishStarted(PayloadPublishStarted),
+    PublishFinished(PayloadPublishFinished),
+    GossipQueued(PayloadGossipQueued),
+    GossipStarted(PayloadGossipStarted),
+    GossipSent(PayloadGossipSent),
+}
+
 versioned_telemetry!(RegistrationsAnswered, persist = "Helix.Registration.Answered" =>
     /// The answer to a `registerValidator` request, with what became of its registrations.
     /// The counts stop where the request did: one refused before its registrations were read

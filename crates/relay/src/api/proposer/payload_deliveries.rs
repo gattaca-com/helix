@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     mem::replace,
     sync::Arc,
     time::{Duration, Instant},
@@ -28,6 +27,7 @@ use ssz::Encode;
 use tokio::sync::oneshot::{Receiver, Sender, error::TryRecvError};
 use tracing::{Instrument, Span, error, field::Empty, info, info_span, warn};
 use url::Position;
+use uuid::Uuid;
 
 use super::{
     CONSENSUS_VERSION_HEADER, ProposerApi, ProposerApiError,
@@ -48,7 +48,10 @@ use crate::{
         SharedPayloadFut,
     },
     gossip::BroadcastGetPayloadParams,
-    spine::messages::{GetPayloadAnswered, ProposerRequestKind},
+    spine::messages::{
+        GetPayloadAnswered, PayloadFetched, PayloadGossipCause, PayloadPublishStarted,
+        PayloadUpdate, ProposerRequestKind,
+    },
 };
 
 const JSON: (&str, &str) = ("content-type", "application/json");
@@ -151,6 +154,7 @@ enum Stage {
 
 struct Delivery {
     version: ProposerApiVersion,
+    request_id: Uuid,
     slot: Slot,
     block_hash: B256,
     proposer: SlotProposer,
@@ -366,6 +370,7 @@ impl<A: Api> PayloadDeliveries<A> {
             Ok((proposer, GetPayloadKind::Primary { rx, dedup_tx })) => {
                 self.deliveries.push(Delivery {
                     version,
+                    request_id: parsed.request_id,
                     slot: parsed.slot,
                     block_hash: parsed.block_hash,
                     proposer,
@@ -461,6 +466,11 @@ impl<A: Api> PayloadDeliveries<A> {
             delivery.trace = fetched.trace;
             info!("found payload for blinded signed block");
             delivery.trace.payload_fetched = utcnow_ns();
+            self.api.report_payload_update(PayloadUpdate::Fetched(PayloadFetched {
+                request_id: delivery.request_id,
+                slot: delivery.slot.as_u64(),
+                block_hash: delivery.block_hash,
+            }));
 
             let bid_slot = delivery.proposer.head_slot + 1;
             match self.api.slot_start(bid_slot, delivery.trace.receive) {
@@ -499,25 +509,21 @@ impl<A: Api> PayloadDeliveries<A> {
         let delivery = &mut self.deliveries[index];
         delivery.trace.slot_start_awaited = utcnow_ns();
 
-        let api = self.api.clone();
-        let proposer_public_key = delivery.proposer.public_key;
-        let gossip_slot = fetched.to_publish.signed_block.slot();
-        let gossip_payload = fetched.to_proposer.data.clone();
-        let gossip_bid = fetched.bid.clone();
         let fork = fetched.fork;
-        spawn_tracked!(async move {
-            api.gossip_payload(
-                gossip_slot,
-                &proposer_public_key,
-                Cow::Owned(gossip_payload),
-                fork,
-                Cow::Owned(gossip_bid),
-                true,
-            )
-            .await;
-        });
+        self.api.spawn_payload_gossip(
+            PayloadGossipCause::GetPayload,
+            fetched.to_publish.signed_block.slot(),
+            delivery.proposer.public_key,
+            fetched.to_proposer.data.clone(),
+            fork,
+            fetched.bid.clone(),
+            true,
+        );
         delivery.trace.gossiped = utcnow_ns();
 
+        self.api.report_payload_update(PayloadUpdate::PublishStarted(PayloadPublishStarted {
+            request_id: delivery.request_id,
+        }));
         let block = fetched.to_publish.as_ssz_bytes();
         let fork = fork.to_string();
         let mut publishing = Publishing {
@@ -646,8 +652,13 @@ impl<A: Api> PayloadDeliveries<A> {
         let Publishing { node_outcomes, response, bid, slot_timing, .. } = *publishing;
 
         let published = MultiBeaconClient::block_published(node_outcomes.into_iter().flatten());
-        let outcome =
-            self.api.on_block_published(published, delivery.slot, delivery.block_hash, &bid);
+        let outcome = self.api.on_block_published(
+            published,
+            delivery.slot,
+            delivery.block_hash,
+            &bid,
+            delivery.request_id,
+        );
 
         let published_ns = utcnow_ns();
         delivery.trace.beacon_client_broadcast = published_ns;
