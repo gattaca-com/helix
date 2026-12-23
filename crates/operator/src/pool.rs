@@ -208,35 +208,75 @@ impl PoolState {
         if self.dropped.contains(collateral_id) {
             return None;
         }
-        let previous =
-            self.local_sets.insert(collateral_id.clone(), local.builder_pubkeys.clone())?;
-        let builder_pubkeys = match self.pools.get(collateral_id).filter(|pool| pool.seen_ts > 0) {
-            None if local.builder_pubkeys.is_empty() => return None,
-            None => local.builder_pubkeys.clone(),
-            Some(_) if previous == local.builder_pubkeys => return None,
-            Some(pool) => {
-                let mut edited: Vec<_> = pool
-                    .members
-                    .iter()
-                    .filter(|key| !previous.contains(key) || local.builder_pubkeys.contains(key))
-                    .copied()
-                    .collect();
-                for key in &local.builder_pubkeys {
-                    if !previous.contains(key) && !edited.contains(key) {
-                        edited.push(*key);
+        // Same-group instances share DB membership. A sibling with a lagging cache may re-add a
+        // removed key until its next DB reload; if it restarts first, the key stays bound.
+        let is_own_pool = !self.local_group.is_empty() && collateral_id == &self.local_group;
+        let previous = self.local_sets.insert(collateral_id.clone(), local.builder_pubkeys.clone());
+        let skip_conflict = |key: &BlsPublicKeyBytes| {
+            if let Some(existing) = self.binding.get(key) &&
+                existing != collateral_id
+            {
+                tracing::warn!(
+                    %key,
+                    existing = %String::from_utf8_lossy(existing),
+                    proposed = %String::from_utf8_lossy(collateral_id),
+                    "skipping own-pool key already bound to another pool"
+                );
+                return true;
+            }
+            false
+        };
+        let (builder_pubkeys, ts_ms) =
+            match self.pools.get(collateral_id).filter(|pool| pool.seen_ts > 0) {
+                None if previous.is_none() || local.builder_pubkeys.is_empty() => return None,
+                None => {
+                    let mut keys = local.builder_pubkeys.clone();
+                    if is_own_pool {
+                        keys.retain(|key| !skip_conflict(key));
                     }
+                    if keys.is_empty() {
+                        return None;
+                    }
+                    (keys, local.ts_ms)
                 }
-                if edited == pool.members {
+                Some(_)
+                    if !is_own_pool &&
+                        previous.as_ref().is_none_or(|prev| *prev == local.builder_pubkeys) =>
+                {
                     return None;
                 }
-                edited
-            }
-        };
-        Some(CollateralMembership {
-            ts_ms: local.ts_ms,
-            collateral_id: collateral_id.clone(),
-            builder_pubkeys,
-        })
+                Some(pool) => {
+                    let mut edited: Vec<_> = pool
+                        .members
+                        .iter()
+                        .filter(|key| {
+                            previous.as_ref().is_none_or(|prev| {
+                                !prev.contains(key) || local.builder_pubkeys.contains(key)
+                            })
+                        })
+                        .copied()
+                        .collect();
+                    for key in &local.builder_pubkeys {
+                        let newly_added = previous.as_ref().is_some_and(|prev| !prev.contains(key));
+                        if (is_own_pool || newly_added) &&
+                            !edited.contains(key) &&
+                            (!is_own_pool || !skip_conflict(key))
+                        {
+                            edited.push(*key);
+                        }
+                    }
+                    if edited == pool.members {
+                        return None;
+                    }
+                    let ts_ms = if is_own_pool {
+                        local.ts_ms.max(pool.seen_ts.saturating_add(1))
+                    } else {
+                        local.ts_ms
+                    };
+                    (edited, ts_ms)
+                }
+            };
+        Some(CollateralMembership { ts_ms, collateral_id: collateral_id.clone(), builder_pubkeys })
     }
 
     pub(crate) fn is_bound(&self, pubkey: &BlsPublicKeyBytes) -> bool {
@@ -767,5 +807,113 @@ mod tests {
         apply(&mut state, &members(2, C1, &[k1])).unwrap();
         assert!(apply(&mut state, &backing(3, C1, eth(10))).unwrap());
         assert_eq!(state.gross(C1), U256::from(eth(10)));
+    }
+
+    /// For our own pool (`collateral_id == local_group`), a resync re-publishes locally backed
+    /// keys that a peer's membership omitted, while still honoring explicit local removals.
+    #[test]
+    fn own_pool_republishes_locally_backed_keys_omitted_by_peer() {
+        let [k1, k2] = [0; 2].map(|_| BlsPublicKeyBytes::random());
+        let mut state = state();
+        let local = |ts_ms, keys: &[BlsPublicKeyBytes]| CollateralMembership {
+            ts_ms,
+            collateral_id: GROUP.to_vec(),
+            builder_pubkeys: keys.to_vec(),
+        };
+
+        assert!(state.local_edit(&local(1, &[k1, k2])).is_none());
+        for msg in [members(1, GROUP, &[k1, k2]), backing(1, GROUP, eth(10)), promote(2, GROUP, k1)]
+        {
+            apply(&mut state, &msg).unwrap();
+        }
+        assert!(state.is_optimistic(&k2));
+
+        // Peer publishes a newer set omitting k2, with a timestamp slightly ahead of our clock.
+        assert!(apply(&mut state, &members(10, GROUP, &[k1])).unwrap());
+        assert!(!state.is_bound(&k2));
+
+        // Next resync sees k2 missing and produces a strictly newer membership restoring it.
+        let restored = state.local_edit(&local(5, &[k1, k2])).expect("own pool must restore k2");
+        assert_eq!(restored.ts_ms, 11);
+        assert_eq!(restored.builder_pubkeys, vec![k1, k2]);
+        assert!(state.apply_membership(&restored).unwrap());
+        assert!(state.is_optimistic(&k2));
+
+        // Steady-state resyncs publish nothing once all local keys are present.
+        assert!(state.local_edit(&local(12, &[k1, k2])).is_none());
+
+        // Removing k2 locally drops it and subsequent resyncs do not re-add it.
+        let removed = state.local_edit(&local(13, &[k1])).expect("local removal must publish");
+        assert_eq!(removed.builder_pubkeys, vec![k1]);
+        assert!(state.apply_membership(&removed).unwrap());
+        assert!(!state.is_bound(&k2));
+        assert!(state.local_edit(&local(14, &[k1])).is_none());
+    }
+
+    /// When a peer replays our own pool before our DB loads, or when our own pool is still unseen,
+    /// `local_edit` restores valid local keys while skipping keys bound to another pool.
+    #[test]
+    fn own_pool_reconciles_after_peer_replay_and_skips_conflicting_keys() {
+        let [k1, k2, k_peer, k_other] = [0; 4].map(|_| BlsPublicKeyBytes::random());
+
+        // Unseen own pool with one conflicting key: skip the conflicting key and publish k1.
+        let mut unseen = state();
+        apply(&mut unseen, &members(1, C2, &[k_other])).unwrap();
+        let unseen_local = |ts_ms, keys: &[BlsPublicKeyBytes]| CollateralMembership {
+            ts_ms,
+            collateral_id: GROUP.to_vec(),
+            builder_pubkeys: keys.to_vec(),
+        };
+        assert!(unseen.local_edit(&unseen_local(1, &[k_other])).is_none());
+        assert!(unseen.local_edit(&unseen_local(2, &[k_other])).is_none());
+        let published = unseen
+            .local_edit(&unseen_local(3, &[k1, k_other]))
+            .expect("valid own key must publish even when another conflicts");
+        assert_eq!(published.builder_pubkeys, vec![k1]);
+        assert!(unseen.apply_membership(&published).unwrap());
+        assert!(unseen.is_bound(&k1));
+        assert_eq!(unseen.binding[&k_other], C2.to_vec());
+
+        // Seen own pool after peer replay: keep peer-only keys and skip conflicting keys.
+        let mut state = state();
+        apply(&mut state, &members(1, GROUP, &[k1, k_peer])).unwrap();
+        apply(&mut state, &members(1, C2, &[k_other])).unwrap();
+
+        let restored = state
+            .local_edit(&CollateralMembership {
+                ts_ms: 2,
+                collateral_id: GROUP.to_vec(),
+                builder_pubkeys: vec![k1, k2, k_other],
+            })
+            .expect("first pass must restore missing own key");
+        assert_eq!(restored.builder_pubkeys, vec![k1, k_peer, k2]);
+        assert!(state.apply_membership(&restored).unwrap());
+        assert!(state.is_bound(&k2));
+        assert!(state.is_bound(&k_peer));
+        assert_eq!(state.binding[&k_other], C2.to_vec());
+    }
+
+    /// Third-party pools, and instances with no configured operator group, do not re-add keys
+    /// omitted by peers.
+    #[test]
+    fn other_pools_do_not_republish_keys_omitted_by_peer() {
+        let [k1, k2] = [0; 2].map(|_| BlsPublicKeyBytes::random());
+        let local = |ts_ms, id: &[u8]| CollateralMembership {
+            ts_ms,
+            collateral_id: id.to_vec(),
+            builder_pubkeys: vec![k1, k2],
+        };
+
+        let mut state = state();
+        assert!(state.local_edit(&local(1, C1)).is_none());
+        apply(&mut state, &members(1, C1, &[k1, k2])).unwrap();
+        apply(&mut state, &members(2, C1, &[k1])).unwrap();
+        assert!(state.local_edit(&local(3, C1)).is_none());
+
+        // An empty local_group never matches an empty collateral_id as an owned pool.
+        let mut ungrouped = PoolState::new(Vec::new(), PromotionMode::Follow, FxHashSet::default());
+        assert!(ungrouped.local_edit(&local(1, b"")).is_none());
+        apply(&mut ungrouped, &members(1, b"", &[k1])).unwrap();
+        assert!(ungrouped.local_edit(&local(2, b"")).is_none());
     }
 }
