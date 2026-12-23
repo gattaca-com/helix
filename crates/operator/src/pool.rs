@@ -208,8 +208,8 @@ impl PoolState {
         if self.dropped.contains(collateral_id) {
             return None;
         }
-        // Same-group instances share DB membership; a sibling with a lagging cache may briefly
-        // re-add a removed key until its next DB reload removes it again.
+        // Same-group instances share DB membership. A sibling with a lagging cache may re-add a
+        // removed key until its next DB reload; if it restarts first, the key stays bound.
         let is_own_pool = !self.local_group.is_empty() && collateral_id == &self.local_group;
         let previous = self.local_sets.insert(collateral_id.clone(), local.builder_pubkeys.clone());
         let skip_conflict = |key: &BlsPublicKeyBytes| {
@@ -229,19 +229,16 @@ impl PoolState {
         let (builder_pubkeys, ts_ms) =
             match self.pools.get(collateral_id).filter(|pool| pool.seen_ts > 0) {
                 None if previous.is_none() || local.builder_pubkeys.is_empty() => return None,
-                None if is_own_pool => {
-                    let keys: Vec<_> = local
-                        .builder_pubkeys
-                        .iter()
-                        .copied()
-                        .filter(|key| !skip_conflict(key))
-                        .collect();
+                None => {
+                    let mut keys = local.builder_pubkeys.clone();
+                    if is_own_pool {
+                        keys.retain(|key| !skip_conflict(key));
+                    }
                     if keys.is_empty() {
                         return None;
                     }
                     (keys, local.ts_ms)
                 }
-                None => (local.builder_pubkeys.clone(), local.ts_ms),
                 Some(_)
                     if !is_own_pool &&
                         previous.as_ref().is_none_or(|prev| *prev == local.builder_pubkeys) =>
