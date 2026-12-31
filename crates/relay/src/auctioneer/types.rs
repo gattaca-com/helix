@@ -376,6 +376,8 @@ pub struct GloasPayload {
     /// Relay receive time of the submission, or of a merge's base.
     pub receive_ns: u64,
     pub fee_recipient: Address,
+    /// True once simulation (or merging) has confirmed the payload bytes match `block_hash`.
+    pub verified: bool,
 }
 
 impl GloasPayload {
@@ -389,7 +391,7 @@ impl GloasPayload {
         // `fee_recipient`, and for trusted bids the builder keeps coinbase and pays in-block.
         // `builder_index`, `value`, and `execution_payment` are stamped when signing.
         let bid = submission.unsigned_bid(fee_recipient, 0, 0);
-        Self { submission, bid, bid_type, receive_ns, fee_recipient }
+        Self { submission, bid, bid_type, receive_ns, fee_recipient, verified: false }
     }
 
     /// See [`PayloadEntry::matches_bid_trace`]. Partial trustless rebids keep the same execution

@@ -204,10 +204,10 @@ impl GloasStakePoller {
                                         };
                                 }
                                 (Ok(builders), payments, withdrawals) => {
-                                    // Update only the relay's trusted index so trusted signing
-                                    // initializes against beacon nodes lacking pending-builder
-                                    // endpoints without mixing trustless wallet state.
-                                    identity.update_relay_trusted_index(
+                                    // Without pending payments/withdrawals we can record reveal
+                                    // identity and disable signing on inactive/under-min balance,
+                                    // but enabling signing requires a complete snapshot.
+                                    identity.apply_partial_relay_builders(
                                         &builders,
                                         chain_info.spec.min_deposit_amount,
                                     );

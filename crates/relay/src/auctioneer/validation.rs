@@ -32,7 +32,7 @@ impl<B: BidAdjustor> Context<B> {
         let bid_trace = submission.bid_trace();
         let trace_mismatch = if submission.fork_name() == ForkName::Gloas {
             self.gloas_payloads.get_for_reveal(&bid_trace.block_hash).is_some_and(|stored| {
-                !stored.matches_bid_trace(bid_trace, submission_data.bid_type)
+                stored.verified && !stored.matches_bid_trace(bid_trace, submission_data.bid_type)
             })
         } else {
             self.payloads

@@ -95,12 +95,6 @@ impl<T> PayloadStore<T> {
         self.current.insert(block_hash, entry);
     }
 
-    /// Inserts only if `key` is not already stored in the current slot, preserving previously
-    /// validated payload bytes when a same-hash rebid arrives.
-    pub fn insert_if_absent(&mut self, key: B256, entry: T) {
-        self.current.entry(key).or_insert(entry);
-    }
-
     /// The current auction's payloads only: a bid is served from this slot.
     pub fn get(&self, block_hash: &B256) -> Option<&T> {
         self.current.get(block_hash)
@@ -483,7 +477,7 @@ impl<B: BidAdjustor> Context<B> {
             };
             let merged =
                 GloasPayload::new(merged, base.fee_recipient, base.receive_ns, base.bid_type);
-            self.gloas_payloads.insert(block_hash, merged);
+            self.gloas_payloads.insert_verified(block_hash, merged);
             return true;
         }
         let Some(original_payload) = self.payloads.get(&response.base_block_hash) else {
@@ -670,6 +664,41 @@ pub fn send_submission_result<P>(
     }
 }
 
+impl PayloadStore<GloasPayload> {
+    /// Stores an optimistic (unverified) payload if absent. Returns `Err(entry)` when an
+    /// unverified entry already occupies `block_hash` so the caller can quarantine `entry` until
+    /// simulation confirms which payload is valid.
+    pub fn insert_unverified(
+        &mut self,
+        block_hash: B256,
+        entry: GloasPayload,
+    ) -> Result<(), GloasPayload> {
+        match self.current.get(&block_hash) {
+            None => {
+                self.current.insert(block_hash, entry);
+                Ok(())
+            }
+            Some(existing) if !existing.verified => Err(entry),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Stores a simulation-verified payload, replacing any unverified optimistic entry while
+    /// preserving already-verified bytes on same-hash rebids.
+    pub fn insert_verified(&mut self, block_hash: B256, mut entry: GloasPayload) {
+        entry.verified = true;
+        if !self.current.get(&block_hash).is_some_and(|e| e.verified) {
+            self.current.insert(block_hash, entry);
+        }
+    }
+
+    pub fn mark_verified(&mut self, block_hash: &B256) {
+        if let Some(entry) = self.current.get_mut(block_hash) {
+            entry.verified = true;
+        }
+    }
+}
+
 #[cfg(test)]
 mod payload_store_tests {
     use super::*;
@@ -700,5 +729,56 @@ mod payload_store_tests {
 
         assert!(store.get_for_reveal(&hash).is_none());
         assert!(stale.contains_key(&hash), "handed back to be dropped off-thread");
+    }
+
+    #[test]
+    fn verified_gloas_payload_replaces_unverified_and_preserves_verified() {
+        use std::sync::Arc;
+
+        use alloy_primitives::{Address, U256};
+        use helix_types::{
+            BidTrace, ExecutionBlockHash, ExecutionPayloadGloas, GloasBidSubmission, GloasBidTrace,
+            GloasBidType, SignedBidSubmissionGloas, TestRandomSeed,
+        };
+
+        let hash = B256::repeat_byte(0xaa);
+        let make = |receive_ns: u64, value: u64| {
+            let mut payload = ExecutionPayloadGloas::default();
+            payload.block_hash = ExecutionBlockHash(hash);
+            let mut trace = BidTrace::test_random();
+            trace.block_hash = hash;
+            trace.value = U256::from(value);
+            let sub = SignedBidSubmissionGloas {
+                message: GloasBidTrace { trace, parent_block_root: B256::ZERO },
+                execution_payload: Arc::new(payload),
+                blobs_bundle: Default::default(),
+                execution_requests: Default::default(),
+                signature: Default::default(),
+            };
+            GloasPayload::new(
+                GloasBidSubmission::from_ssz_bytes(ssz::Encode::as_ssz_bytes(&sub).into()).unwrap(),
+                Address::ZERO,
+                receive_ns,
+                GloasBidType::TrustlessFull,
+            )
+        };
+
+        let mut store = PayloadStore::<GloasPayload>::with_capacity(4);
+        assert!(store.insert_unverified(hash, make(1, 10)).is_ok());
+        assert!(!store.get(&hash).unwrap().verified);
+
+        // Second unverified entry on the same hash is returned for quarantine.
+        assert!(store.insert_unverified(hash, make(2, 20)).is_err());
+        assert_eq!(store.get(&hash).unwrap().receive_ns, 1);
+
+        // Verified payload replaces the unverified entry.
+        store.insert_verified(hash, make(3, 30));
+        assert!(store.get(&hash).unwrap().verified);
+        assert_eq!(store.get(&hash).unwrap().receive_ns, 3);
+
+        // Subsequent verified or unverified rebids preserve the original verified payload bytes.
+        assert!(store.insert_unverified(hash, make(4, 40)).is_ok());
+        store.insert_verified(hash, make(5, 50));
+        assert_eq!(store.get(&hash).unwrap().receive_ns, 3);
     }
 }

@@ -167,6 +167,7 @@ impl<B: BidAdjustor> Context<B> {
         match &mut submission {
             SignedBidSubmission::Gloas(new) => {
                 if let Some(stored) = self.gloas_payloads.get_for_reveal(&bid.block_hash) &&
+                    stored.verified &&
                     stored.submission.bid_trace().builder_pubkey == bid.builder_pubkey &&
                     stored.bid_type == submission_data.bid_type &&
                     stored.submission.bid_trace().value == bid.value
@@ -259,8 +260,11 @@ impl<B: BidAdjustor> Context<B> {
                     producers,
                 );
                 let block_hash = entry.submission.bid_trace().block_hash;
-                if is_trusted_claim {
-                    self.gloas_payloads.insert_if_absent(block_hash, entry);
+                if is_optimistic && is_trusted_claim {
+                    if let Err(entry) = self.gloas_payloads.insert_unverified(block_hash, entry) {
+                        self.quarantined_payloads
+                            .insert((submission_id, block_hash), QuarantinedPayload::Gloas(entry));
+                    }
                 } else {
                     self.quarantined_payloads
                         .insert((submission_id, block_hash), QuarantinedPayload::Gloas(entry));
@@ -354,9 +358,11 @@ impl<B: BidAdjustor> Context<B> {
                         self.payloads.insert(block_hash, entry);
                     }
                     Some(QuarantinedPayload::Gloas(entry)) => {
-                        self.gloas_payloads.insert_if_absent(block_hash, entry);
+                        self.gloas_payloads.insert_verified(block_hash, entry);
                     }
-                    None => {}
+                    None => {
+                        self.gloas_payloads.mark_verified(&block_hash);
+                    }
                 }
                 self.bid_sorter.sort(*bid, trace, false, producers);
 

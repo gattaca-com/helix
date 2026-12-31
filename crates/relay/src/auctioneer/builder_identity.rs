@@ -170,23 +170,29 @@ impl GloasBuilderIdentity {
         self.wallets.iter().map(|w| w.pubkey).collect()
     }
 
-    /// Updates the relay's own trusted signing index from a `builders` response without modifying
-    /// mapped wallets or trustless spendable balances, so trusted signing still tracks relay
-    /// eligibility against beacon nodes lacking pending-builder endpoints.
-    pub fn update_relay_trusted_index(&self, builders: &[BuilderSummary], min_deposit_amount: u64) {
+    /// Handles a partial beacon response (builders available, pending payments/withdrawals
+    /// unavailable): records the relay's reveal index and clears trusted signing if the relay is
+    /// absent, inactive, or below `min_deposit_amount`, without ever enabling signing eligibility
+    /// or modifying mapped wallets. Enabling signing requires a complete snapshot via
+    /// [`Self::update_standings`].
+    pub fn apply_partial_relay_builders(
+        &self,
+        builders: &[BuilderSummary],
+        min_deposit_amount: u64,
+    ) {
         let entry = builders.iter().find(|b| b.builder.pubkey == self.wallets[0].pubkey);
         if let Some(entry) = entry {
             let mut state = self.state.write();
             state.wallets[0].reveal_builder_index = Some(entry.index);
         }
-        let active_index = entry.and_then(|e| {
-            (e.status == BuilderStatus::Active &&
+        let still_eligible = entry.is_some_and(|e| {
+            e.status == BuilderStatus::Active &&
                 e.builder.version == 0 &&
-                e.builder.balance >= min_deposit_amount)
-                .then_some(e.index)
+                e.builder.balance >= min_deposit_amount
         });
-        self.relay_builder_index
-            .store(active_index.unwrap_or(UNRESOLVED_BUILDER_INDEX), Ordering::Relaxed);
+        if !still_eligible {
+            self.relay_builder_index.store(UNRESOLVED_BUILDER_INDEX, Ordering::Relaxed);
+        }
     }
 
     /// Applies a consistent pinned beacon-state snapshot. Ignores out-of-order older snapshots and
@@ -739,10 +745,10 @@ mod tests {
         assert_eq!(identity.builder_index(), None);
         assert!(identity.is_managed_builder_index(21));
 
-        // Partial beacon response activates trusted relay index without disturbing mapped wallet,
-        // and an inactive partial response clears trusted signing while keeping reveal identity.
-        identity.update_relay_trusted_index(&builders, GWEI);
-        assert_eq!(identity.builder_index(), Some(21));
+        // Partial beacon response cannot restore trusted signing after a reserve failure and does
+        // not disturb mapped wallets.
+        identity.apply_partial_relay_builders(&builders, GWEI);
+        assert_eq!(identity.builder_index(), None);
         assert_eq!(identity.bid_caps_at(12, true, None, t0).relay.available_stake_gwei, 0);
         assert!(
             identity
@@ -750,11 +756,25 @@ mod tests {
                 .is_ok()
         );
 
+        // Complete snapshot covering reserve restores trusted signing; an inactive partial response
+        // clears trusted signing immediately while keeping reveal identity and mapped wallets.
+        identity.update_standings_at(
+            12,
+            B256::repeat_byte(0x05),
+            B256::repeat_byte(0x06),
+            &builders,
+            &payments,
+            &[],
+            GWEI,
+            t0,
+        );
+        assert_eq!(identity.builder_index(), Some(21));
+
         let inactive_relay = [
             summary(&relay_kp, 21, BuilderStatus::Exited, 3 * GWEI),
             summary(&mapped_kp, 99, BuilderStatus::Active, 5 * GWEI),
         ];
-        identity.update_relay_trusted_index(&inactive_relay, GWEI);
+        identity.apply_partial_relay_builders(&inactive_relay, GWEI);
         assert_eq!(identity.builder_index(), None);
         assert!(identity.is_managed_builder_index(21));
         // Mapped wallet's index was not mixed by the partial response.
