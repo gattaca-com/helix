@@ -665,22 +665,10 @@ pub fn send_submission_result<P>(
 }
 
 impl PayloadStore<GloasPayload> {
-    /// Stores an optimistic (unverified) payload if absent. Returns `Err(entry)` when an
-    /// unverified entry already occupies `block_hash` so the caller can quarantine `entry` until
-    /// simulation confirms which payload is valid.
-    pub fn insert_unverified(
-        &mut self,
-        block_hash: B256,
-        entry: GloasPayload,
-    ) -> Result<(), GloasPayload> {
-        match self.current.get(&block_hash) {
-            None => {
-                self.current.insert(block_hash, entry);
-                Ok(())
-            }
-            Some(existing) if !existing.verified => Err(entry),
-            Some(_) => Ok(()),
-        }
+    /// Stores an optimistic (unverified) payload when no entry is present for `block_hash`.
+    /// Callers force conflicting submissions onto the quarantine path before calling this.
+    pub fn insert_unverified(&mut self, block_hash: B256, entry: GloasPayload) {
+        self.current.entry(block_hash).or_insert(entry);
     }
 
     /// Stores a simulation-verified payload, replacing any unverified optimistic entry while
@@ -764,12 +752,8 @@ mod payload_store_tests {
         };
 
         let mut store = PayloadStore::<GloasPayload>::with_capacity(4);
-        assert!(store.insert_unverified(hash, make(1, 10)).is_ok());
+        store.insert_unverified(hash, make(1, 10));
         assert!(!store.get(&hash).unwrap().verified);
-
-        // Second unverified entry on the same hash is returned for quarantine.
-        assert!(store.insert_unverified(hash, make(2, 20)).is_err());
-        assert_eq!(store.get(&hash).unwrap().receive_ns, 1);
 
         // Verified payload replaces the unverified entry.
         store.insert_verified(hash, make(3, 30));
@@ -777,7 +761,7 @@ mod payload_store_tests {
         assert_eq!(store.get(&hash).unwrap().receive_ns, 3);
 
         // Subsequent verified or unverified rebids preserve the original verified payload bytes.
-        assert!(store.insert_unverified(hash, make(4, 40)).is_ok());
+        store.insert_unverified(hash, make(4, 40));
         store.insert_verified(hash, make(5, 50));
         assert_eq!(store.get(&hash).unwrap().receive_ns, 3);
     }

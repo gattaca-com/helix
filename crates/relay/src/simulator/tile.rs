@@ -761,6 +761,7 @@ impl Validation {
             submission_id: req.submission_id,
             block_hash,
             payment_check: req.payment_check,
+            bid_value: bid.value,
             txs: res.unwrap_or_default(),
             retried: self.retried,
         };

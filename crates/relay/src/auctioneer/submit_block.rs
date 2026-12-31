@@ -79,15 +79,19 @@ impl<B: BidAdjustor> Context<B> {
         let bid = Bid::from_submission_data(submission_data, payload_attributes.parent_root());
 
         // Block hashes leak and only the simulator checks them. Known builders may claim an
-        // unclaimed or own-builder_id hash; everything else is quarantined until simulated.
+        // unclaimed or own-builder_id hash; everything else — including any Gloas hash that still
+        // has an unverified optimistic payload — is quarantined and simulated independently.
+        let existing_gloas = (submission_data.submission.fork_name() == ForkName::Gloas)
+            .then(|| self.gloas_payloads.get_for_reveal(&bid.block_hash))
+            .flatten();
+        let has_unverified_gloas = existing_gloas.is_some_and(|stored| !stored.verified);
         let stored_builder = if submission_data.submission.fork_name() == ForkName::Gloas {
-            self.gloas_payloads
-                .get_for_reveal(&bid.block_hash)
-                .map(|stored| stored.submission.bid_trace().builder_pubkey)
+            existing_gloas.map(|stored| stored.submission.bid_trace().builder_pubkey)
         } else {
             self.payloads.get(&bid.block_hash).map(|stored| *stored.bid_data_ref().builder_pubkey)
         };
-        let is_trusted_claim = builder_info.builder_id.is_some() &&
+        let is_trusted_claim = !has_unverified_gloas &&
+            builder_info.builder_id.is_some() &&
             stored_builder.is_none_or(|stored| {
                 stored == bid.builder_pubkey ||
                     self.cache
@@ -261,10 +265,7 @@ impl<B: BidAdjustor> Context<B> {
                 );
                 let block_hash = entry.submission.bid_trace().block_hash;
                 if is_optimistic && is_trusted_claim {
-                    if let Err(entry) = self.gloas_payloads.insert_unverified(block_hash, entry) {
-                        self.quarantined_payloads
-                            .insert((submission_id, block_hash), QuarantinedPayload::Gloas(entry));
-                    }
+                    self.gloas_payloads.insert_unverified(block_hash, entry);
                 } else {
                     self.quarantined_payloads
                         .insert((submission_id, block_hash), QuarantinedPayload::Gloas(entry));

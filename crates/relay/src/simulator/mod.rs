@@ -193,8 +193,8 @@ pub struct Simulators {
     /// Sampled-so-far and seen-so-far counts per builder for the current slot.
     sample_state: FxHashMap<BlsPublicKeyBytes, SampleState>,
     /// Blocks sent to a simulator this slot; resubmissions of the same block under the same
-    /// payment mode share the result.
-    seen_blocks: FxHashMap<(B256, PaymentCheck), SeenBlock>,
+    /// payment mode (and checked payment value for EL-paid bids) share the result.
+    seen_blocks: FxHashMap<SeenBlockKey, SeenBlock>,
     /// If we have any synced simulator
     accept_optimistic: bool,
     /// Results produced synchronously (dropped/sampled-out/drained requests,
@@ -228,6 +228,7 @@ impl SimDone {
                     // Never dispatched: zero skips sim telemetry in `emit_sim_outcome`.
                     block_hash: B256::ZERO,
                     payment_check: req.payment_check,
+                    bid_value: req.submission.bid_trace().value,
                     txs: Vec::new(),
                     retried: false,
                 }),
@@ -291,7 +292,11 @@ impl Simulators {
                     self.on_task_response(id, error, elapsed, started);
                     if let SimResult::Validate((_, Some(inner))) = result.as_ref() {
                         self.on_block_simulated(
-                            (inner.block_hash, inner.payment_check),
+                            SeenBlockKey::new(
+                                inner.block_hash,
+                                inner.payment_check,
+                                inner.bid_value,
+                            ),
                             inner.submission_id,
                             &inner.result,
                         );
@@ -365,7 +370,7 @@ impl Simulators {
 
     fn on_block_simulated(
         &mut self,
-        key: (B256, PaymentCheck),
+        key: SeenBlockKey,
         submission_id: Uuid,
         result: &Result<SubmissionTrace, BlockSimError>,
     ) {
@@ -414,6 +419,7 @@ impl Simulators {
                     // Never dispatched: zero skips sim telemetry in `emit_sim_outcome`.
                     block_hash: B256::ZERO,
                     payment_check: req.payment_check,
+                    bid_value: req.submission.bid_trace().value,
                     txs: Vec::new(),
                     retried: false,
                 }),
@@ -486,7 +492,12 @@ impl Simulators {
 
         self.local_telemetry.sims_reqs += 1;
 
-        let seen = self.seen_blocks.get_mut(&(*req.submission.block_hash(), req.payment_check));
+        let seen_key = SeenBlockKey::new(
+            *req.submission.block_hash(),
+            req.payment_check,
+            req.submission.bid_trace().value,
+        );
+        let seen = self.seen_blocks.get_mut(&seen_key);
         match seen.filter(|_| req.is_trusted_claim) {
             Some(SeenBlock::InFlight(_, waiting)) => {
                 self.local_telemetry.duplicate_skipped += 1;
@@ -589,7 +600,11 @@ impl Simulators {
             } else if let Some((req, response)) = self.merge_requests.next_req() {
                 started.extend(self.spawn_merge_sim(id, req, response));
             } else if let Some(req) = std::iter::from_fn(|| self.superseded.pop()).find(|req| {
-                !self.seen_blocks.contains_key(&(*req.submission.block_hash(), req.payment_check))
+                !self.seen_blocks.contains_key(&SeenBlockKey::new(
+                    *req.submission.block_hash(),
+                    req.payment_check,
+                    req.submission.bid_trace().value,
+                ))
             }) {
                 self.local_telemetry.superseded_sent += 1;
                 started.extend(self.spawn_sim(id, req));
@@ -603,9 +618,10 @@ impl Simulators {
     /// block hash is zero (completion skips those too, keeping the pair).
     fn spawn_sim(&mut self, id: usize, req: ValidationRequest) -> Option<SimStarted> {
         let block_hash = *req.submission.block_hash();
+        let bid_value = req.submission.bid_trace().value;
         if req.is_trusted_claim {
             self.seen_blocks
-                .entry((block_hash, req.payment_check))
+                .entry(SeenBlockKey::new(block_hash, req.payment_check, bid_value))
                 .or_insert_with(|| SeenBlock::InFlight(req.submission_id, Vec::new()));
         }
 
@@ -625,6 +641,7 @@ impl Simulators {
                     submission_id: req.submission_id,
                     block_hash,
                     payment_check: req.payment_check,
+                    bid_value,
                     txs: Vec::new(),
                     retried: false,
                 }),
@@ -1002,6 +1019,7 @@ pub struct SimulationResultInner {
     pub submission_id: Uuid,
     pub block_hash: B256,
     pub payment_check: PaymentCheck,
+    pub bid_value: U256,
     pub txs: Vec<TxDetail>,
     pub retried: bool,
 }
@@ -1269,6 +1287,25 @@ fn ssz_request(
     .into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SeenBlockKey {
+    block_hash: B256,
+    payment_check: PaymentCheck,
+    /// Required EL payment value for `Proposer`/`Recipient`; zero for `Skip` so trustless-partial
+    /// rebids with different CL values share one simulation.
+    checked_value: U256,
+}
+
+impl SeenBlockKey {
+    fn new(block_hash: B256, payment_check: PaymentCheck, value: U256) -> Self {
+        let checked_value = match payment_check {
+            PaymentCheck::Skip => U256::ZERO,
+            PaymentCheck::Proposer | PaymentCheck::Recipient(_) => value,
+        };
+        Self { block_hash, payment_check, checked_value }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use helix_common::simulator::SszValidationRequest;
@@ -1297,14 +1334,41 @@ mod tests {
     }
 
     #[test]
-    fn seen_blocks_isolates_payment_modes() {
+    fn seen_blocks_isolates_payment_modes_and_checked_values() {
         let (mut pool, _tile) = Simulators::new(vec![]);
         let hash = B256::repeat_byte(0x42);
         let recipient = PaymentCheck::Recipient(Address::repeat_byte(0x77));
-        pool.seen_blocks.insert((hash, PaymentCheck::Skip), SeenBlock::Done(Ok(())));
+        let v1 = U256::from(100u64);
+        let v2 = U256::from(200u64);
 
-        assert!(pool.seen_blocks.contains_key(&(hash, PaymentCheck::Skip)));
-        assert!(!pool.seen_blocks.contains_key(&(hash, PaymentCheck::Proposer)));
-        assert!(!pool.seen_blocks.contains_key(&(hash, recipient)));
+        // PaymentCheck::Skip reuses across values (trustless-partial rebids).
+        pool.seen_blocks
+            .insert(SeenBlockKey::new(hash, PaymentCheck::Skip, v1), SeenBlock::Done(Ok(())));
+        assert!(pool.seen_blocks.contains_key(&SeenBlockKey::new(hash, PaymentCheck::Skip, v2)));
+        assert!(!pool.seen_blocks.contains_key(&SeenBlockKey::new(
+            hash,
+            PaymentCheck::Proposer,
+            v1
+        )));
+        assert!(!pool.seen_blocks.contains_key(&SeenBlockKey::new(hash, recipient, v1)));
+
+        // Recipient and Proposer isolate distinct required payment values so a lower-value
+        // simulation cannot authorize a higher unpaid bid.
+        pool.seen_blocks.insert(SeenBlockKey::new(hash, recipient, v1), SeenBlock::Done(Ok(())));
+        assert!(pool.seen_blocks.contains_key(&SeenBlockKey::new(hash, recipient, v1)));
+        assert!(!pool.seen_blocks.contains_key(&SeenBlockKey::new(hash, recipient, v2)));
+
+        pool.seen_blocks
+            .insert(SeenBlockKey::new(hash, PaymentCheck::Proposer, v1), SeenBlock::Done(Ok(())));
+        assert!(pool.seen_blocks.contains_key(&SeenBlockKey::new(
+            hash,
+            PaymentCheck::Proposer,
+            v1
+        )));
+        assert!(!pool.seen_blocks.contains_key(&SeenBlockKey::new(
+            hash,
+            PaymentCheck::Proposer,
+            v2
+        )));
     }
 }

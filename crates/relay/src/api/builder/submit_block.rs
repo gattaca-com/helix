@@ -14,6 +14,7 @@ use helix_types::BlsPublicKeyBytes;
 use http::{HeaderMap, StatusCode};
 use tokio::time::timeout;
 use tracing::trace;
+use uuid::Uuid;
 
 use super::api::BuilderApi;
 use crate::{
@@ -40,9 +41,10 @@ impl<A: Api> BuilderApi<A> {
         headers: HeaderMap,
         body: bytes::Bytes,
     ) -> Response {
-        let id = extract_request_id(&headers);
+        let request_id = extract_request_id(&headers);
+        let submission_id = Uuid::new_v4();
 
-        tracing::Span::current().record("id", tracing::field::display(id));
+        tracing::Span::current().record("id", tracing::field::display(request_id));
 
         trace!("start handler");
 
@@ -55,7 +57,7 @@ impl<A: Api> BuilderApi<A> {
 
         observe_client_to_server_latency(&headers, trace.receive_ns.0);
 
-        let header = match InternalBidSubmissionHeader::from_http_headers(id, headers) {
+        let header = match InternalBidSubmissionHeader::from_http_headers(submission_id, headers) {
             Ok(header) => header,
             Err(err) => return BuilderApiError::InvalidBidType(err).into_response(),
         };
