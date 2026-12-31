@@ -1,6 +1,7 @@
 use std::str::FromStr;
 
 use alloy_primitives::Address;
+use helix_types::GloasBidType;
 use http::HeaderMap;
 
 pub mod builder_api;
@@ -20,24 +21,29 @@ pub enum PaymentCheck {
 }
 
 impl PaymentCheck {
+    pub fn bid_type(self) -> GloasBidType {
+        match self {
+            Self::Proposer => GloasBidType::Trusted,
+            Self::Recipient(_) => GloasBidType::TrustlessFull,
+            Self::Skip => GloasBidType::TrustlessPartial,
+        }
+    }
+
     pub fn from_headers(headers: &HeaderMap) -> Result<Self, &'static str> {
-        let skip = match headers.get(HEADER_SIM_SKIP_PAYMENT) {
-            None => false,
-            Some(v) => match v.to_str() {
-                Ok("true") => true,
-                Ok("false") => false,
-                _ => return Err("invalid x-skip-payment header"),
-            },
+        let skip = match headers.get(HEADER_SIM_SKIP_PAYMENT).map(|v| v.to_str()) {
+            None | Some(Ok("false")) => false,
+            Some(Ok("true")) => true,
+            _ => return Err("invalid x-skip-payment header"),
         };
-        let recipient = match headers.get(HEADER_SIM_PAYMENT_RECIPIENT) {
-            None => None,
-            Some(v) => {
-                let s = v.to_str().map_err(|_| "invalid x-payment-recipient header")?;
-                let addr =
-                    Address::from_str(s).map_err(|_| "invalid x-payment-recipient header")?;
-                Some(addr)
-            }
-        };
+        let recipient = headers
+            .get(HEADER_SIM_PAYMENT_RECIPIENT)
+            .map(|v| {
+                v.to_str()
+                    .ok()
+                    .and_then(|s| Address::from_str(s).ok())
+                    .ok_or("invalid x-payment-recipient header")
+            })
+            .transpose()?;
         match (skip, recipient) {
             (true, Some(_)) => Err("conflicting payment validation headers"),
             (true, None) => Ok(Self::Skip),

@@ -10,14 +10,14 @@ use helix_common::{
     self, RequestTimings, SubmissionTrace, api_provider::ApiProvider,
     metrics::SUB_CLIENT_TO_SERVER_LATENCY, utils::extract_request_id,
 };
-use helix_types::{BidTypeError, BlsPublicKeyBytes, GloasBidType};
+use helix_types::BlsPublicKeyBytes;
 use http::{HeaderMap, StatusCode};
 use tokio::time::timeout;
 use tracing::trace;
 
 use super::api::BuilderApi;
 use crate::{
-    api::{Api, FutureBidSubmissionResult, HEADER_BID_TYPE, builder::error::BuilderApiError},
+    api::{Api, FutureBidSubmissionResult, builder::error::BuilderApiError},
     auctioneer::{InternalBidSubmissionHeader, SubmissionRef},
     spine::messages::NewBidSubmission,
 };
@@ -55,20 +55,10 @@ impl<A: Api> BuilderApi<A> {
 
         observe_client_to_server_latency(&headers, trace.receive_ns.0);
 
-        let bid_type = match headers.get(HEADER_BID_TYPE) {
-            None => GloasBidType::Trusted,
-            Some(val) => match val.to_str() {
-                Ok(s) => match GloasBidType::from_header_value(s) {
-                    Ok(bt) => bt,
-                    Err(err) => return BuilderApiError::InvalidBidType(err).into_response(),
-                },
-                Err(_) => {
-                    return BuilderApiError::InvalidBidType(BidTypeError::Invalid).into_response();
-                }
-            },
+        let header = match InternalBidSubmissionHeader::from_http_headers(id, headers) {
+            Ok(header) => header,
+            Err(err) => return BuilderApiError::InvalidBidType(err).into_response(),
         };
-
-        let header = InternalBidSubmissionHeader::from_http_headers(id, headers, bid_type);
 
         let future_result_id = api.future_results.push(FutureBidSubmissionResult::new());
 

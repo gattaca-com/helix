@@ -429,98 +429,88 @@ fn refusing_an_unsupported_fork_cannot_demote_a_builder() {
 }
 
 #[tokio::test]
-async fn payment_recipient_header_checks_relay_wallet_instead_of_proposer() {
-    let fixture = Fixture::new().await;
-    let relay_wallet = Address::repeat_byte(0x77);
-    let payment = U256::from(ETH / 2);
-    let txs = vec![signed_transfer(
-        &fixture.signers[0],
-        fixture.chain_id,
-        0,
-        relay_wallet,
-        payment,
-        100 * GWEI,
-        0,
-    )];
-    let built =
-        fixture.build_block(fixture.genesis_hash, fixture.genesis_timestamp + 12, txs, Vec::new());
-    let mut submission = fixture.submission(&built);
-    submission.message.value = payment;
-    let mut request = fixture.ssz_request(&built, false);
-    request.signed_bid_submission = fixture.encode_submission(submission);
-    let body = request.as_ssz_bytes();
-
-    // Default payment check fails because the proposer was not paid.
-    let (status, msg) = post(&fixture, "/validate", body.clone()).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{msg}");
-
-    // With X-Payment-Recipient set to relay_wallet, the block passes.
-    let wallet_hex = format!("{relay_wallet:#x}");
-    let (status, msg) = post_with_headers(
-        &fixture,
-        "/validate",
-        &[(HEADER_SIM_PAYMENT_RECIPIENT, wallet_hex.as_str())],
-        body.clone(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{msg}");
-
-    // Pointing X-Payment-Recipient at a different address rejects the block.
-    let other_hex = format!("{:#x}", Address::repeat_byte(0x88));
-    let (status, msg) = post_with_headers(
-        &fixture,
-        "/validate",
-        &[(HEADER_SIM_PAYMENT_RECIPIENT, other_hex.as_str())],
-        body,
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{msg}");
-}
-
-#[tokio::test]
-async fn skip_payment_header_accepts_unpaid_block_but_still_enforces_blacklist() {
-    let fixture = Fixture::new().await;
-    let listed = Address::repeat_byte(0x9a);
+async fn payment_override_headers_apply_on_gloas_and_reject_on_fulu() {
+    let fixture = Fixture::amsterdam().await;
+    // Funded genesis accounts distinct from coinbase (signers[0]) and proposer (signers[3]) so
+    // 21_000-gas transfers do not incur Amsterdam's new-account creation gas.
+    let relay_wallet = fixture.signers[2].address();
+    let listed = fixture.signers[1].address();
     let fixture = fixture.disallow(&[listed]);
-    let txs = vec![signed_transfer(
-        &fixture.signers[1],
-        fixture.chain_id,
-        0,
-        listed,
-        U256::from(1),
-        100 * GWEI,
-        0,
-    )];
-    let built =
-        fixture.build_block(fixture.genesis_hash, fixture.genesis_timestamp + 12, txs, Vec::new());
-    let mut submission = fixture.submission(&built);
-    submission.message.value = U256::from(ETH);
-    let encoded = fixture.encode_submission(submission);
+    let payment = U256::from(ETH / 2);
 
-    // Without blacklist, X-Skip-Payment: true accepts an unpaid block with value > 0.
-    let mut unfiltered = fixture.ssz_request(&built, false);
-    unfiltered.apply_blacklist = false;
-    unfiltered.signed_bid_submission = encoded.clone();
+    // Block pays relay_wallet (not proposer) and touches no blacklisted address.
+    let built = fixture.build_block(
+        fixture.genesis_hash,
+        fixture.genesis_timestamp + 12,
+        vec![signed_transfer(
+            &fixture.signers[0],
+            fixture.chain_id,
+            0,
+            relay_wallet,
+            payment,
+            100 * GWEI,
+            0,
+        )],
+        Vec::new(),
+    );
+    let mut gloas_req = fixture.gloas_ssz_request(&built);
+    let mut sub =
+        helix_types::SignedBidSubmissionGloas::from_ssz_bytes(&gloas_req.signed_bid_submission)
+            .unwrap();
+    sub.message.trace.value = payment;
+    gloas_req.signed_bid_submission = sub.as_ssz_bytes();
+    let body = gloas_req.as_ssz_bytes();
+
+    let wallet_hex = format!("{relay_wallet:#x}");
+    let other_hex = format!("{:#x}", Address::repeat_byte(0x88));
+    for (headers, expected) in [
+        (&[][..], StatusCode::BAD_REQUEST),
+        (&[(HEADER_SIM_PAYMENT_RECIPIENT, wallet_hex.as_str())][..], StatusCode::OK),
+        (&[(HEADER_SIM_PAYMENT_RECIPIENT, other_hex.as_str())][..], StatusCode::BAD_REQUEST),
+        (&[(HEADER_SIM_SKIP_PAYMENT, "true")][..], StatusCode::OK),
+    ] {
+        let (status, msg) = post_with_headers(&fixture, "/validate", headers, body.clone()).await;
+        assert_eq!(status, expected, "{headers:?}: {msg}");
+    }
+
+    // X-Skip-Payment still enforces the blacklist on Gloas.
+    let bl_built = fixture.build_block(
+        fixture.genesis_hash,
+        fixture.genesis_timestamp + 12,
+        vec![signed_transfer(
+            &fixture.signers[1],
+            fixture.chain_id,
+            0,
+            relay_wallet,
+            U256::from(1),
+            100 * GWEI,
+            0,
+        )],
+        Vec::new(),
+    );
+    let mut bl_req = fixture.gloas_ssz_request(&bl_built);
+    bl_req.apply_blacklist = true;
     let (status, msg) = post_with_headers(
         &fixture,
         "/validate",
         &[(HEADER_SIM_SKIP_PAYMENT, "true")],
-        unfiltered.as_ssz_bytes(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{msg}");
-
-    // With blacklist enabled, X-Skip-Payment: true still rejects blacklisted interactions.
-    let mut filtering = fixture.ssz_request(&built, false);
-    filtering.apply_blacklist = true;
-    filtering.signed_bid_submission = encoded;
-    let (status, msg) = post_with_headers(
-        &fixture,
-        "/validate",
-        &[(HEADER_SIM_SKIP_PAYMENT, "true")],
-        filtering.as_ssz_bytes(),
+        bl_req.as_ssz_bytes(),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{msg}");
     assert!(msg.contains("blacklisted"), "{msg}");
+
+    // Payment override headers are rejected on non-Gloas (Fulu) requests.
+    let fulu_fixture = Fixture::new().await;
+    let fulu_built =
+        fulu_fixture.build_on(fulu_fixture.genesis_hash, fulu_fixture.genesis_timestamp + 12, 0);
+    let fulu_body = fulu_fixture.ssz_request(&fulu_built, true).as_ssz_bytes();
+    let (status, msg) = post_with_headers(
+        &fulu_fixture,
+        "/validate",
+        &[(HEADER_SIM_SKIP_PAYMENT, "true")],
+        fulu_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{msg}");
 }

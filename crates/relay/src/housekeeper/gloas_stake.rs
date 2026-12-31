@@ -1,101 +1,106 @@
 use std::{
+    future::Future,
+    pin::Pin,
     sync::Arc,
-    task::Poll,
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
+use alloy_primitives::B256;
+use bytes::Bytes;
+use futures::future::join3;
 use helix_common::{
     beacon::{
         MultiBeaconClient,
         beacon_client::BeaconClient,
         types::{
-            BeaconBuilderEntry, BeaconHeaderData, BeaconResponse, BuilderPendingPayment,
-            BuilderPendingWithdrawal, FinalityCheckpoints,
+            BeaconHeaderData, BeaconResponse, BuilderPendingPayment, BuilderPendingWithdrawal,
+            BuilderSummary,
         },
     },
     chain_info::ChainInfo,
-    http::client::{HttpClient, PendingResponse},
+    http::{
+        client::{HttpClient, PendingResponse},
+        error::HttpClientError,
+    },
 };
 use helix_types::{ForkName, Slot};
 use serde::{Serialize, de::DeserializeOwned};
 use tracing::{info, warn};
 
-use crate::auctioneer::{GloasBuilderIdentity, IdentityStanding};
+use crate::auctioneer::GloasBuilderIdentity;
 
+const STAKE_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const STAKE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const STAKE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-const MIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-enum RequestSlot<T> {
-    Pending(Box<PendingResponse>),
-    Done(T),
-}
-
-impl<T: Serialize + DeserializeOwned> RequestSlot<T> {
-    fn poll(&mut self) -> Result<bool, String> {
-        let Self::Pending(req) = self else {
-            return Ok(true);
-        };
-        match req.poll_json::<BeaconResponse<T>>() {
-            Poll::Pending => Ok(false),
-            Poll::Ready(Ok(resp)) => {
-                *self = Self::Done(resp.data);
-                Ok(true)
-            }
-            Poll::Ready(Err(err)) => Err(err.to_string()),
-        }
-    }
-
-    fn into_done(self) -> Option<T> {
-        match self {
-            Self::Done(v) => Some(v),
-            Self::Pending(_) => None,
-        }
-    }
-}
-
-struct StatePoll {
-    state_slot: u64,
-    builders: RequestSlot<Vec<BeaconBuilderEntry>>,
-    finality: RequestSlot<FinalityCheckpoints>,
-    payments: RequestSlot<Vec<BuilderPendingPayment>>,
-    withdrawals: RequestSlot<Vec<BuilderPendingWithdrawal>>,
-}
+type StateFetchResult = (
+    Result<Vec<BuilderSummary>, HttpClientError>,
+    Result<Vec<BuilderPendingPayment>, HttpClientError>,
+    Result<Vec<BuilderPendingWithdrawal>, HttpClientError>,
+);
+type StateFetchFuture = Pin<Box<dyn Future<Output = StateFetchResult> + Send>>;
 
 enum PollPhase {
     Header { client: Arc<BeaconClient>, req: Box<PendingResponse> },
-    State(Box<StatePoll>),
+    State { state_slot: u64, fut: StateFetchFuture },
+}
+
+async fn fetch_json<T: Serialize + DeserializeOwned>(
+    req: PendingResponse,
+) -> Result<T, HttpClientError> {
+    let (status, bytes) = req.await?;
+    if !(200..300).contains(&status) {
+        return Err(HttpClientError::RequestFailed(format!("HTTP {status}")));
+    }
+    let resp: BeaconResponse<T> = serde_json::from_slice(&bytes)
+        .map_err(|e| HttpClientError::RequestFailed(e.to_string()))?;
+    Ok(resp.data)
 }
 
 /// Non-blocking beacon-API poller for Gloas CL builder standings (relay + mapped wallets).
 ///
-/// Each poll pins all state reads to a single `state_root` obtained from `headers/head` so
-/// builder balances, finality, pending payments, and pending withdrawals come from one
-/// consistent beacon state.
+/// Each poll pins `builders`, `builder_pending_payments`, and `builder_pending_withdrawals` to
+/// one `state_root` (from head SSE events, with `headers/head` fallback for startup/recovery).
 pub(crate) struct GloasStakePoller {
-    poll_interval: Duration,
+    builders_body: Bytes,
     next_poll: Instant,
     beacon_offset: usize,
+    pending_head: Option<(u64, B256)>,
+    latest_head_slot: u64,
     phase: Option<PollPhase>,
     last_relay_status: Option<(Option<u64>, bool)>,
 }
 
 impl GloasStakePoller {
-    pub fn new(poll_interval: Duration) -> Self {
+    pub fn new(identity: &GloasBuilderIdentity) -> Self {
+        let pubkeys: Vec<String> =
+            identity.all_staked_pubkeys().into_iter().map(|pk| pk.to_string()).collect();
+        let builders_body =
+            Bytes::from(serde_json::json!({ "ids": pubkeys }).to_string().into_bytes());
         Self {
-            poll_interval: poll_interval.max(MIN_POLL_INTERVAL),
+            builders_body,
             next_poll: Instant::now(),
             beacon_offset: 0,
+            pending_head: None,
+            latest_head_slot: 0,
             phase: None,
             last_relay_status: None,
         }
     }
 
-    /// Schedules an immediate refresh on the next poll cycle when idle (e.g. on a new slot).
-    pub fn trigger_soon(&mut self) {
-        if self.phase.is_none() {
-            self.next_poll = Instant::now();
+    /// Triggers a direct state-root poll from a beacon head SSE event, dropping any obsolete
+    /// in-flight poll for an older slot.
+    pub fn on_head_event(&mut self, slot: u64, state_root: B256) {
+        if slot < self.latest_head_slot {
+            return;
         }
+        self.latest_head_slot = slot;
+        self.pending_head = Some((slot, state_root));
+        if matches!(self.phase, Some(PollPhase::State { state_slot, .. }) if state_slot < slot) {
+            self.phase = None;
+        }
+        self.next_poll = Instant::now();
     }
 
     pub fn poll(
@@ -106,7 +111,8 @@ impl GloasStakePoller {
         head_slot: Slot,
         identity: &GloasBuilderIdentity,
     ) {
-        if beacon_client.beacon_clients.is_empty() {
+        let num_beacons = beacon_client.beacon_clients.len();
+        if num_beacons == 0 {
             return;
         }
         if chain_info.fork_at_slot(head_slot) != ForkName::Gloas &&
@@ -119,147 +125,76 @@ impl GloasStakePoller {
             match phase {
                 PollPhase::Header { client, mut req } => {
                     match req.poll_json::<BeaconResponse<BeaconHeaderData>>() {
-                        Poll::Pending => {
-                            self.phase = Some(PollPhase::Header { client, req });
-                        }
+                        Poll::Pending => self.phase = Some(PollPhase::Header { client, req }),
                         Poll::Ready(Ok(resp)) => {
-                            let state_slot = resp.data.header.message.slot;
-                            let state_root = resp.data.header.message.state_root;
-                            let pubkeys: Vec<String> = identity
-                                .all_staked_pubkeys()
-                                .into_iter()
-                                .map(|pk| pk.to_string())
-                                .collect();
-                            let body = serde_json::json!({ "ids": pubkeys }).to_string();
-                            let started = (|| {
-                                let builders_url = client
-                                    .config
-                                    .url
-                                    .join(&format!("eth/v1/beacon/states/{state_root}/builders"))
-                                    .map_err(|e| e.to_string())?;
-                                let finality_url = client
-                                    .config
-                                    .url
-                                    .join(&format!(
-                                        "eth/v1/beacon/states/{state_root}/finality_checkpoints"
-                                    ))
-                                    .map_err(|e| e.to_string())?;
-                                let payments_url = client
-                                    .config
-                                    .url
-                                    .join(&format!(
-                                        "eth/v1/beacon/states/{state_root}/builder_pending_payments"
-                                    ))
-                                    .map_err(|e| e.to_string())?;
-                                let withdrawals_url = client
-                                    .config
-                                    .url
-                                    .join(&format!(
-                                        "eth/v1/beacon/states/{state_root}/builder_pending_withdrawals"
-                                    ))
-                                    .map_err(|e| e.to_string())?;
-
-                                let builders = http_client
-                                    .post(&builders_url, body.into())
-                                    .map_err(|e| e.to_string())?
-                                    .with_timeout(STAKE_REQUEST_TIMEOUT);
-                                let finality = http_client
-                                    .get(&finality_url)
-                                    .map_err(|e| e.to_string())?
-                                    .with_timeout(STAKE_REQUEST_TIMEOUT);
-                                let payments = http_client
-                                    .get(&payments_url)
-                                    .map_err(|e| e.to_string())?
-                                    .with_timeout(STAKE_REQUEST_TIMEOUT);
-                                let withdrawals = http_client
-                                    .get(&withdrawals_url)
-                                    .map_err(|e| e.to_string())?
-                                    .with_timeout(STAKE_REQUEST_TIMEOUT);
-                                Ok::<_, String>(PollPhase::State(Box::new(StatePoll {
-                                    state_slot,
-                                    builders: RequestSlot::Pending(Box::new(builders)),
-                                    finality: RequestSlot::Pending(Box::new(finality)),
-                                    payments: RequestSlot::Pending(Box::new(payments)),
-                                    withdrawals: RequestSlot::Pending(Box::new(withdrawals)),
-                                })))
-                            })();
-
-                            match started {
-                                Ok(next) => self.phase = Some(next),
-                                Err(err) => {
-                                    warn!(%err, "failed to start Gloas stake state queries");
-                                    self.on_failure(beacon_client.beacon_clients.len());
-                                }
-                            }
+                            let msg = resp.data.header.message;
+                            self.start_state_poll(
+                                http_client,
+                                &client,
+                                msg.slot,
+                                msg.state_root,
+                                num_beacons,
+                            );
                         }
                         Poll::Ready(Err(err)) => {
                             warn!(%err, "failed to fetch beacon head header for Gloas stake poll");
-                            self.on_failure(beacon_client.beacon_clients.len());
+                            self.on_failure(num_beacons);
                         }
                     }
                 }
-                PollPhase::State(mut state) => {
-                    let state_slot = state.state_slot;
-                    let result = (|| {
-                        let b_done = state.builders.poll()?;
-                        let f_done = state.finality.poll()?;
-                        let p_done = state.payments.poll()?;
-                        let w_done = state.withdrawals.poll()?;
-                        Ok::<bool, String>(b_done && f_done && p_done && w_done)
-                    })();
-
-                    match result {
-                        Ok(false) => {
-                            self.phase = Some(PollPhase::State(state));
-                        }
-                        Ok(true) => {
-                            let builders = state.builders.into_done().expect("builders done");
-                            let finality = state.finality.into_done().expect("finality done");
-                            let payments = state.payments.into_done().expect("payments done");
-                            let withdrawals =
-                                state.withdrawals.into_done().expect("withdrawals done");
-                            let pubkeys = identity.all_staked_pubkeys();
-                            let standings = IdentityStanding::from_beacon_state(
-                                &pubkeys,
-                                &builders,
-                                finality.finalized.epoch,
-                                &payments,
-                                &withdrawals,
-                                chain_info.spec.min_deposit_amount,
-                            );
-                            identity.update_standings(state_slot, &standings);
-
-                            let relay_status = (standings[0].builder_index, standings[0].active);
-                            if self.last_relay_status != Some(relay_status) {
-                                match relay_status {
-                                    (Some(builder_index), active) => info!(
-                                        builder_index,
-                                        active,
-                                        spendable_gwei = standings[0].spendable_gwei,
-                                        state_slot,
-                                        "updated relay Gloas builder standing"
-                                    ),
-                                    (None, _) => {
-                                        warn!(
+                PollPhase::State { state_slot, mut fut } => {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Pending => self.phase = Some(PollPhase::State { state_slot, fut }),
+                        Poll::Ready((builders, payments, withdrawals)) => {
+                            match (builders, payments, withdrawals) {
+                                (Ok(builders), Ok(payments), Ok(withdrawals)) => {
+                                    let (builder_index, spendable_gwei) = identity
+                                        .update_standings(
                                             state_slot,
-                                            "relay key is not in the Gloas builder registry"
-                                        )
+                                            &builders,
+                                            &payments,
+                                            &withdrawals,
+                                            chain_info.spec.min_deposit_amount,
+                                        );
+                                    let active = spendable_gwei.is_some();
+                                    let status = (builder_index, active);
+                                    if self.last_relay_status != Some(status) {
+                                        info!(
+                                            ?builder_index,
+                                            active,
+                                            ?spendable_gwei,
+                                            state_slot,
+                                            "updated relay Gloas builder standing"
+                                        );
+                                        self.last_relay_status = Some(status);
                                     }
+                                    // Keep `beacon_offset` sticky on the working client so nodes
+                                    // lacking pending-builder endpoints do not cause flapping.
+                                    self.next_poll = Instant::now() +
+                                        if active {
+                                            STAKE_POLL_INTERVAL
+                                        } else {
+                                            STAKE_RETRY_INTERVAL
+                                        };
                                 }
-                                self.last_relay_status = Some(relay_status);
+                                (Ok(builders), payments, withdrawals) => {
+                                    // Still record `builder_index` so trusted signing initializes
+                                    // even when a beacon node
+                                    // lacks the pending-builder endpoints.
+                                    identity.update_builder_indices(&builders);
+                                    let err = payments.err().or_else(|| withdrawals.err());
+                                    warn!(
+                                        ?err,
+                                        state_slot, "failed to fetch Gloas pending builder state"
+                                    );
+                                    self.on_failure(num_beacons);
+                                }
+                                (Err(err), _, _) => {
+                                    warn!(%err, state_slot, "failed to poll Gloas CL stake state");
+                                    self.on_failure(num_beacons);
+                                }
                             }
-
-                            self.beacon_offset = 0;
-                            self.next_poll = Instant::now() +
-                                if standings[0].active {
-                                    self.poll_interval
-                                } else {
-                                    STAKE_RETRY_INTERVAL
-                                };
-                        }
-                        Err(err) => {
-                            warn!(%err, state_slot, "failed to poll Gloas CL stake state");
-                            self.on_failure(beacon_client.beacon_clients.len());
                         }
                     }
                 }
@@ -271,12 +206,11 @@ impl GloasStakePoller {
             return;
         }
 
-        let len = beacon_client.beacon_clients.len();
-        let Some(client) =
-            beacon_client.beacon_clients_by_last_response().nth(self.beacon_offset % len)
-        else {
+        let client = &beacon_client.beacon_clients[self.beacon_offset % num_beacons];
+        if let Some((state_slot, state_root)) = self.pending_head.take() {
+            self.start_state_poll(http_client, client, state_slot, state_root, num_beacons);
             return;
-        };
+        }
         match client
             .config
             .url
@@ -292,7 +226,47 @@ impl GloasStakePoller {
             }
             Err(err) => {
                 warn!(%err, "failed to start Gloas head header request");
-                self.on_failure(len);
+                self.on_failure(num_beacons);
+            }
+        }
+    }
+
+    fn start_state_poll(
+        &mut self,
+        http_client: &HttpClient,
+        client: &BeaconClient,
+        state_slot: u64,
+        state_root: B256,
+        num_beacons: usize,
+    ) {
+        let prefix = format!("eth/v1/beacon/states/{state_root}");
+        let started = (|| {
+            let url = |suffix: &str| {
+                client.config.url.join(&format!("{prefix}/{suffix}")).map_err(|e| e.to_string())
+            };
+            let builders = http_client
+                .post(&url("builders")?, self.builders_body.clone())
+                .map_err(|e| e.to_string())?
+                .with_timeout(STAKE_REQUEST_TIMEOUT);
+            let payments = http_client
+                .get(&url("builder_pending_payments")?)
+                .map_err(|e| e.to_string())?
+                .with_timeout(STAKE_REQUEST_TIMEOUT);
+            let withdrawals = http_client
+                .get(&url("builder_pending_withdrawals")?)
+                .map_err(|e| e.to_string())?
+                .with_timeout(STAKE_REQUEST_TIMEOUT);
+            Ok::<_, String>(Box::pin(join3(
+                fetch_json(builders),
+                fetch_json(payments),
+                fetch_json(withdrawals),
+            )) as StateFetchFuture)
+        })();
+        match started {
+            Ok(fut) => self.phase = Some(PollPhase::State { state_slot, fut }),
+            Err(err) => {
+                warn!(%err, state_slot, "failed to start Gloas stake state queries");
+                self.on_failure(num_beacons);
             }
         }
     }
@@ -305,13 +279,11 @@ impl GloasStakePoller {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::B256;
     use helix_common::{
-        BeaconClientConfig,
-        beacon::{beacon_client::BeaconClient, types::BeaconBuilder},
+        BeaconClientConfig, beacon::beacon_client::BeaconClient,
         utils::install_default_crypto_provider,
     };
-    use helix_types::{BlsKeypair, BlsPublicKeyBytes, get_fixed_pubkey_bytes};
+    use helix_types::{BlsKeypair, BlsPublicKeyBytes};
     use httpmock::{
         Method::{GET, POST},
         MockServer,
@@ -320,167 +292,96 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compute_standings_applies_active_reserve_payments_and_withdrawals() {
-        let pk_relay = get_fixed_pubkey_bytes(0);
-        let pk_mapped = get_fixed_pubkey_bytes(1);
-        let pk_inactive = get_fixed_pubkey_bytes(2);
-        let pk_missing = get_fixed_pubkey_bytes(3);
-
-        let builders = vec![
-            BeaconBuilderEntry {
-                index: 21,
-                builder: BeaconBuilder {
-                    pubkey: pk_relay,
-                    version: 0,
-                    balance: 10_000_000_000,
-                    deposit_epoch: 5,
-                    withdrawable_epoch: u64::MAX,
-                },
-            },
-            BeaconBuilderEntry {
-                index: 62,
-                builder: BeaconBuilder {
-                    pubkey: pk_mapped,
-                    version: 0,
-                    balance: 4_000_000_000,
-                    deposit_epoch: 9,
-                    withdrawable_epoch: u64::MAX,
-                },
-            },
-            BeaconBuilderEntry {
-                index: 99,
-                builder: BeaconBuilder {
-                    pubkey: pk_inactive,
-                    version: 0,
-                    balance: 50_000_000_000,
-                    // Not yet finalized (deposit_epoch == finalized_epoch).
-                    deposit_epoch: 10,
-                    withdrawable_epoch: u64::MAX,
-                },
-            },
-        ];
-
-        let payments = vec![
-            BuilderPendingPayment {
-                withdrawal: BuilderPendingWithdrawal { amount: 2_000_000_000, builder_index: 21 },
-            },
-            BuilderPendingPayment {
-                withdrawal: BuilderPendingWithdrawal { amount: 500_000_000, builder_index: 62 },
-            },
-            // Unrelated builder index should be ignored.
-            BuilderPendingPayment {
-                withdrawal: BuilderPendingWithdrawal { amount: 999_000_000, builder_index: 777 },
-            },
-        ];
-        let withdrawals =
-            vec![BuilderPendingWithdrawal { amount: 1_500_000_000, builder_index: 21 }];
-
-        let standings = IdentityStanding::from_beacon_state(
-            &[pk_relay, pk_mapped, pk_inactive, pk_missing],
-            &builders,
-            10,
-            &payments,
-            &withdrawals,
-            1_000_000_000,
-        );
-
-        assert_eq!(standings, vec![
-            IdentityStanding {
-                builder_index: Some(21),
-                active: true,
-                // 10 - 1 (reserve) - 2 (payment) - 1.5 (withdrawal) = 5.5 ETH
-                spendable_gwei: 5_500_000_000,
-            },
-            IdentityStanding {
-                builder_index: Some(62),
-                active: true,
-                // 4 - 1 (reserve) - 0.5 (payment) = 2.5 ETH
-                spendable_gwei: 2_500_000_000,
-            },
-            IdentityStanding { builder_index: Some(99), active: false, spendable_gwei: 0 },
-            IdentityStanding { builder_index: None, active: false, spendable_gwei: 0 },
-        ]);
-    }
-
-    #[test]
-    fn poller_fetches_pinned_state_root_and_updates_identity() {
+    fn poller_falls_back_to_working_beacon_and_stays_sticky() {
         install_default_crypto_provider();
-        let server = MockServer::start();
+        let silver = MockServer::start();
+        let lighthouse = MockServer::start();
         let relay_kp = BlsKeypair::random();
         let relay_pk = BlsPublicKeyBytes::from(relay_kp.pk.serialize());
         let state_root = B256::repeat_byte(0xab);
 
-        server.mock(|when, then| {
+        let builders_body = serde_json::json!({
+            "data": [{
+                "index": "62",
+                "status": "active",
+                "builder": {
+                    "pubkey": relay_pk.to_string(),
+                    "version": "0",
+                    "balance": "12000000000"
+                }
+            }]
+        });
+
+        // First beacon lacks pending-builder endpoints (404), like Silver on Hoodi.
+        silver.mock(|when, then| {
+            when.method(POST).path(format!("/eth/v1/beacon/states/{state_root:#x}/builders"));
+            then.status(200).json_body(builders_body.clone());
+        });
+        silver.mock(|when, then| {
+            when.method(GET)
+                .path(format!("/eth/v1/beacon/states/{state_root:#x}/builder_pending_payments"));
+            then.status(404);
+        });
+        silver.mock(|when, then| {
+            when.method(GET)
+                .path(format!("/eth/v1/beacon/states/{state_root:#x}/builder_pending_withdrawals"));
+            then.status(404);
+        });
+
+        // Second beacon serves all three endpoints.
+        lighthouse.mock(|when, then| {
             when.method(GET).path("/eth/v1/beacon/headers/head");
             then.status(200).json_body(serde_json::json!({
-                "data": {
-                    "header": {
-                        "message": {
-                            "slot": "445206",
-                            "state_root": format!("{state_root:#x}")
-                        }
-                    }
-                }
+                "data": { "header": { "message": { "slot": "445206", "state_root": format!("{state_root:#x}") } } }
             }));
         });
-        server.mock(|when, then| {
+        lighthouse.mock(|when, then| {
             when.method(POST).path(format!("/eth/v1/beacon/states/{state_root:#x}/builders"));
-            then.status(200).json_body(serde_json::json!({
-                "data": [{
-                    "index": "21",
-                    "status": "active",
-                    "builder": {
-                        "pubkey": relay_pk.to_string(),
-                        "version": "0",
-                        "balance": "12000000000",
-                        "deposit_epoch": "1",
-                        "withdrawable_epoch": "18446744073709551615"
-                    }
-                }]
-            }));
+            then.status(200).json_body(builders_body);
         });
-        server.mock(|when, then| {
-            when.method(GET)
-                .path(format!("/eth/v1/beacon/states/{state_root:#x}/finality_checkpoints"));
-            then.status(200).json_body(serde_json::json!({
-                "data": { "finalized": { "epoch": "100" } }
-            }));
-        });
-        server.mock(|when, then| {
+        lighthouse.mock(|when, then| {
             when.method(GET)
                 .path(format!("/eth/v1/beacon/states/{state_root:#x}/builder_pending_payments"));
             then.status(200).json_body(serde_json::json!({
-                "data": [{ "withdrawal": { "amount": "1500000000", "builder_index": "21" } }]
+                "data": [{ "withdrawal": { "amount": "1500000000", "builder_index": "62" } }]
             }));
         });
-        server.mock(|when, then| {
+        lighthouse.mock(|when, then| {
             when.method(GET)
                 .path(format!("/eth/v1/beacon/states/{state_root:#x}/builder_pending_withdrawals"));
             then.status(200).json_body(serde_json::json!({
-                "data": [{ "amount": "500000000", "builder_index": "21" }]
+                "data": [{ "amount": "500000000", "builder_index": "62" }]
             }));
         });
 
-        let url = server.url("/").parse().unwrap();
-        let beacon_client =
-            MultiBeaconClient::new(vec![Arc::new(BeaconClient::new(BeaconClientConfig { url }))]);
+        let beacon_client = MultiBeaconClient::new(vec![
+            Arc::new(BeaconClient::new(BeaconClientConfig {
+                url: silver.url("/").parse().unwrap(),
+            })),
+            Arc::new(BeaconClient::new(BeaconClientConfig {
+                url: lighthouse.url("/").parse().unwrap(),
+            })),
+        ]);
         let http_client = HttpClient::new().unwrap();
         let mut chain_info = ChainInfo::default();
         chain_info.spec.gloas_fork_epoch = Some(helix_types::Epoch::new(0));
         let identity = GloasBuilderIdentity::new(relay_kp);
-        let mut poller = GloasStakePoller::new(Duration::from_secs(4));
+        let mut poller = GloasStakePoller::new(&identity);
+        poller.on_head_event(445206, state_root);
 
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while identity.builder_index().is_none() {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while identity.bid_caps(445207, true, None).relay.available_stake_gwei == 0 {
             assert!(Instant::now() < deadline, "timed out waiting for GloasStakePoller");
             poller.poll(&http_client, &beacon_client, &chain_info, Slot::new(445206), &identity);
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        let caps = identity.bid_caps_snapshot(445207, true, None);
+        let caps = identity.bid_caps(445207, true, None);
         assert_eq!(caps.state_slot, 445206);
-        assert_eq!(caps.relay.builder_index, Some(21));
-        // 12 - 1 (min_deposit_amount) - 1.5 - 0.5 = 9 ETH
+        assert_eq!(caps.relay.builder_index, Some(62));
+        // 12 - 1 (min_deposit_amount) - 1.5 - 0.5 = 9 ETH.
         assert_eq!(caps.relay.available_stake_gwei, 9_000_000_000);
+        // Offset remains pinned to the working beacon (index 1).
+        assert_eq!(poller.beacon_offset, 1);
     }
 }

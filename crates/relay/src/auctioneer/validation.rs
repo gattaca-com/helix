@@ -1,12 +1,14 @@
-use alloy_primitives::B256;
+use alloy_primitives::{B256, U256};
 use flux_profiler::timed;
-use helix_common::{BuilderInfo, ForkKey, PayloadAttributesUpdate, is_local_dev};
+use helix_common::{
+    BuilderInfo, ForkKey, PayloadAttributesUpdate, api::PaymentCheck, is_local_dev,
+};
 use helix_types::{BlockValidationError, ForkName, GloasBidType, Submission};
 
 use crate::auctioneer::{
     bid_adjustor::BidAdjustor,
     context::Context,
-    types::{SlotData, SubmissionData, exact_gwei, execution_payment_gwei},
+    types::{SlotData, SubmissionData, WEI_PER_GWEI, exact_gwei},
 };
 
 impl<B: BidAdjustor> Context<B> {
@@ -16,7 +18,7 @@ impl<B: BidAdjustor> Context<B> {
         submission_data: &SubmissionData,
         builder_info: &BuilderInfo,
         slot_data: &'a SlotData,
-    ) -> Result<&'a PayloadAttributesUpdate, BlockValidationError> {
+    ) -> Result<(&'a PayloadAttributesUpdate, PaymentCheck), BlockValidationError> {
         let submission = &submission_data.submission;
 
         if submission.slot() != self.bid_slot {
@@ -77,7 +79,7 @@ impl<B: BidAdjustor> Context<B> {
         self.cache
             .submission_versions
             .insert(*submission.builder_pubkey(), (slot, submission_data.version));
-        self.validate_submission_data(
+        let payment_check = self.validate_submission_data(
             submission,
             submission_data.decoder_params.fork_name,
             submission_data.bid_type,
@@ -87,7 +89,7 @@ impl<B: BidAdjustor> Context<B> {
         )?;
         check_if_trusted_builder(builder_info, slot_data)?;
 
-        Ok(payload_attributes)
+        Ok((payload_attributes, payment_check))
     }
 
     #[timed]
@@ -99,7 +101,7 @@ impl<B: BidAdjustor> Context<B> {
         withdrawals_root: Option<B256>,
         slot_data: &SlotData,
         payload_attributes: &PayloadAttributesUpdate,
-    ) -> Result<(), BlockValidationError> {
+    ) -> Result<PaymentCheck, BlockValidationError> {
         check_submission_fork(decoded_fork, slot_data.current_fork)?;
         if bid_type.is_trustless() && slot_data.current_fork != ForkName::Gloas {
             return Err(BlockValidationError::TrustlessBidUnsupportedOnFork {
@@ -134,22 +136,27 @@ impl<B: BidAdjustor> Context<B> {
             });
         }
 
-        match bid_type {
+        let payment_check = match bid_type {
             GloasBidType::Trusted => {
-                if let Some(max) = self
-                    .builder_preferences
-                    .max_execution_payment(&bid_trace.proposer_pubkey, self.bid_slot.as_u64())
-                {
-                    let got = execution_payment_gwei(bid_trace.value);
-                    if got > max {
-                        return Err(BlockValidationError::ExecutionPaymentAboveMax { got, max });
-                    }
+                if slot_data.current_fork == ForkName::Gloas {
+                    let max = self
+                        .builder_preferences
+                        .max_execution_payment(&bid_trace.proposer_pubkey, self.bid_slot.as_u64());
+                    check_gloas_trusted_cap(bid_trace.value, max)?;
                 }
+                PaymentCheck::Proposer
             }
-            GloasBidType::TrustlessFull => {
-                if self.config.gloas.relay_payment_wallet.is_none() {
-                    return Err(BlockValidationError::TrustlessFullNotConfigured);
-                }
+            GloasBidType::TrustlessFull | GloasBidType::TrustlessPartial => {
+                let payment_check = if bid_type == GloasBidType::TrustlessFull {
+                    let wallet = self
+                        .config
+                        .gloas
+                        .relay_payment_wallet
+                        .ok_or(BlockValidationError::TrustlessFullNotConfigured)?;
+                    PaymentCheck::Recipient(wallet)
+                } else {
+                    PaymentCheck::Skip
+                };
                 let bid_gwei = exact_gwei(bid_trace.value)?;
                 self.gloas_builder_identity.validate_trustless_stake(
                     bid_type,
@@ -157,17 +164,9 @@ impl<B: BidAdjustor> Context<B> {
                     self.bid_slot.as_u64(),
                     bid_gwei,
                 )?;
+                payment_check
             }
-            GloasBidType::TrustlessPartial => {
-                let bid_gwei = exact_gwei(bid_trace.value)?;
-                self.gloas_builder_identity.validate_trustless_stake(
-                    bid_type,
-                    &bid_trace.builder_pubkey,
-                    self.bid_slot.as_u64(),
-                    bid_gwei,
-                )?;
-            }
-        }
+        };
 
         if *payload.prev_randao() != payload_attributes.prev_randao {
             return Err(BlockValidationError::PrevRandaoMismatch {
@@ -183,8 +182,21 @@ impl<B: BidAdjustor> Context<B> {
             });
         }
 
-        Ok(())
+        Ok(payment_check)
     }
+}
+
+/// On Gloas, absent `max_execution_payment` disables trusted EL payments; exact wei comparison
+/// ensures flooring cannot admit an over-cap bid.
+fn check_gloas_trusted_cap(value: U256, max_gwei: Option<u64>) -> Result<(), BlockValidationError> {
+    let max = max_gwei.unwrap_or(0);
+    let max_wei = U256::from(max) * U256::from(WEI_PER_GWEI);
+    if value > max_wei {
+        let got = (value.saturating_add(U256::from(WEI_PER_GWEI - 1)) / U256::from(WEI_PER_GWEI))
+            .saturating_to::<u64>();
+        return Err(BlockValidationError::ExecutionPaymentAboveMax { got, max });
+    }
+    Ok(())
 }
 
 pub fn check_if_trusted_builder(
@@ -358,5 +370,25 @@ mod tests {
             ),
             "the slot's fork is the one the submission had to match",
         );
+    }
+
+    #[test]
+    fn gloas_trusted_cap_requires_preference_and_checks_exact_wei() {
+        use alloy_primitives::U256;
+
+        use crate::auctioneer::{types::WEI_PER_GWEI, validation::check_gloas_trusted_cap};
+
+        // Absent max_execution_payment disables trusted bids on Gloas.
+        assert!(matches!(
+            check_gloas_trusted_cap(U256::from(1u64), None),
+            Err(BlockValidationError::ExecutionPaymentAboveMax { got: 1, max: 0 })
+        ));
+        // Exact cap passes; 1 wei above cap fails (flooring must not admit it).
+        let cap_wei = U256::from(5u64) * U256::from(WEI_PER_GWEI);
+        assert!(check_gloas_trusted_cap(cap_wei, Some(5)).is_ok());
+        assert!(matches!(
+            check_gloas_trusted_cap(cap_wei + U256::from(1u64), Some(5)),
+            Err(BlockValidationError::ExecutionPaymentAboveMax { got: 6, max: 5 })
+        ));
     }
 }

@@ -113,23 +113,8 @@ impl std::fmt::Display for Compression {
 }
 
 #[repr(u8)]
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    TypeHash,
-    ByteStable,
-    ssz_derive::Encode,
-    ssz_derive::Decode,
-)]
-#[byte_stable(crate = "::flux_versioned_types::byte_stable")]
-#[ssz(enum_behaviour = "tag")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, AsRefStr, EnumString)]
+#[strum(serialize_all = "kebab-case", ascii_case_insensitive)]
 pub enum GloasBidType {
     #[default]
     Trusted = 0,
@@ -150,35 +135,20 @@ pub enum BidTypeError {
 impl GloasBidType {
     pub fn from_header_value(raw: &str) -> Result<Self, BidTypeError> {
         let value = raw.trim();
-        if value.eq_ignore_ascii_case("trusted") {
-            Ok(Self::Trusted)
-        } else if value.eq_ignore_ascii_case("trustless-full") {
-            Ok(Self::TrustlessFull)
-        } else if value.eq_ignore_ascii_case("trustless-partial") {
-            Ok(Self::TrustlessPartial)
-        } else if value.eq_ignore_ascii_case("native") {
-            Err(BidTypeError::UnsupportedNative)
-        } else {
-            Err(BidTypeError::Invalid)
+        if value.eq_ignore_ascii_case("native") {
+            return Err(BidTypeError::UnsupportedNative);
         }
+        value.parse().map_err(|_| BidTypeError::Invalid)
     }
 
     pub fn is_trustless(self) -> bool {
-        matches!(self, Self::TrustlessFull | Self::TrustlessPartial)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Trusted => "trusted",
-            Self::TrustlessFull => "trustless-full",
-            Self::TrustlessPartial => "trustless-partial",
-        }
+        !matches!(self, Self::Trusted)
     }
 }
 
 impl Display for GloasBidType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(self.as_ref())
     }
 }
 
@@ -295,29 +265,16 @@ impl BidSubmissionFlags {
     }
 
     pub fn bid_type(&self) -> Result<GloasBidType, ParseError> {
-        match (
-            self.contains(Self::BID_TYPE_TRUSTLESS_FULL),
-            self.contains(Self::BID_TYPE_TRUSTLESS_PARTIAL),
-        ) {
-            (false, false) => Ok(GloasBidType::Trusted),
-            (true, false) => Ok(GloasBidType::TrustlessFull),
-            (false, true) => Ok(GloasBidType::TrustlessPartial),
-            (true, true) => Err(ParseError::InvalidBidType(self.bits())),
+        match self.bits() >> 6 {
+            0 => Ok(GloasBidType::Trusted),
+            1 => Ok(GloasBidType::TrustlessFull),
+            2 => Ok(GloasBidType::TrustlessPartial),
+            _ => Err(ParseError::InvalidBidType(self.bits())),
         }
     }
 
-    pub fn set_bid_type(&mut self, bid_type: GloasBidType) {
-        self.remove(Self::BID_TYPE_TRUSTLESS_FULL | Self::BID_TYPE_TRUSTLESS_PARTIAL);
-        match bid_type {
-            GloasBidType::Trusted => {}
-            GloasBidType::TrustlessFull => self.insert(Self::BID_TYPE_TRUSTLESS_FULL),
-            GloasBidType::TrustlessPartial => self.insert(Self::BID_TYPE_TRUSTLESS_PARTIAL),
-        }
-    }
-
-    pub fn with_bid_type(mut self, bid_type: GloasBidType) -> Self {
-        self.set_bid_type(bid_type);
-        self
+    pub fn with_bid_type(self, bid_type: GloasBidType) -> Self {
+        Self::from_bits_retain((self.bits() & 0x3f) | ((bid_type as u8) << 6))
     }
 }
 
@@ -419,35 +376,29 @@ mod tests {
     }
 
     #[test]
-    fn tcp_header_rejects_reserved_bid_type_bits() {
-        let header = BidSubmissionHeader {
+    fn bid_type_tcp_and_header_parsing() {
+        let mut buf = Vec::new();
+        BidSubmissionHeader {
             sequence_number: 1,
             merge_type: MergeType::None,
             flags: BidSubmissionFlags::BID_TYPE_TRUSTLESS_FULL |
                 BidSubmissionFlags::BID_TYPE_TRUSTLESS_PARTIAL,
-        };
-        let mut buffer = Vec::new();
-        header.append_encoded(&mut buffer);
-
+        }
+        .append_encoded(&mut buf);
         assert!(matches!(
-            BidSubmissionHeader::try_from(buffer.as_slice()),
+            BidSubmissionHeader::try_from(buf.as_slice()),
             Err(ParseError::InvalidBidType(_))
         ));
-    }
 
-    #[test]
-    fn gloas_bid_type_header_parsing() {
-        assert_eq!(GloasBidType::from_header_value("trusted"), Ok(GloasBidType::Trusted));
-        assert_eq!(
-            GloasBidType::from_header_value("trustless-full"),
-            Ok(GloasBidType::TrustlessFull)
-        );
-        assert_eq!(
-            GloasBidType::from_header_value("trustless-partial"),
-            Ok(GloasBidType::TrustlessPartial)
-        );
-        assert_eq!(GloasBidType::from_header_value("native"), Err(BidTypeError::UnsupportedNative));
-        assert_eq!(GloasBidType::from_header_value("bogus"), Err(BidTypeError::Invalid));
-        assert_eq!(GloasBidType::from_header_value(""), Err(BidTypeError::Invalid));
+        for (raw, expected) in [
+            ("trusted", Ok(GloasBidType::Trusted)),
+            ("trustless-full", Ok(GloasBidType::TrustlessFull)),
+            ("trustless-partial", Ok(GloasBidType::TrustlessPartial)),
+            ("native", Err(BidTypeError::UnsupportedNative)),
+            ("bogus", Err(BidTypeError::Invalid)),
+            ("", Err(BidTypeError::Invalid)),
+        ] {
+            assert_eq!(GloasBidType::from_header_value(raw), expected, "{raw}");
+        }
     }
 }

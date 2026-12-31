@@ -23,7 +23,7 @@ use helix_common::{
     api_provider::{ApiProvider, header_u64},
     utils::{extract_request_id, utcnow_ns},
 };
-use helix_types::{ForkName, SignedBuilderRequestAuth, Slot};
+use helix_types::{BlsPublicKeyBytes, ForkName, SignedBuilderRequestAuth, Slot};
 use http::HeaderMap;
 use ssz::Decode;
 use tokio::time::Instant;
@@ -223,7 +223,7 @@ impl<A: Api> ProposerStream for ExecutionPayloadBidStream<A> {
     async fn send_bid(
         &self,
         socket: &mut WebSocket,
-        last_sent: &mut Option<(B256, U256)>,
+        last_sent: &mut Option<(B256, U256, BlsPublicKeyBytes)>,
     ) -> SendResult {
         let Ok(rx) = self.api.auctioneer_handle.get_execution_payload_bid(self.params, *last_sent)
         else {
@@ -249,7 +249,7 @@ impl<A: Api> ProposerStream for ExecutionPayloadBidStream<A> {
 
         let block_hash = bid.trace.block_hash;
         let value = bid.trace.value;
-        *last_sent = Some((block_hash, value));
+        *last_sent = Some((block_hash, value, bid.trace.builder_pubkey));
 
         let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + bid.signed_bid.len());
         frame.extend_from_slice(&[FRAME_KIND_BID, fork_byte(ForkName::Gloas)]);

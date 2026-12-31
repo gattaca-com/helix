@@ -240,10 +240,8 @@ impl HousekeeperTile {
             sync_check_pending: Vec::new(),
             sync_check_next: Instant::now(),
             sync_best: None,
+            gloas_stake_poller: GloasStakePoller::new(&gloas_builder_identity),
             gloas_builder_identity,
-            gloas_stake_poller: GloasStakePoller::new(Duration::from_millis(
-                config.gloas.stake_poll_interval_ms,
-            )),
             head_block_fetches: Vec::with_capacity(4),
             head: (Slot::new(0), B256::ZERO),
             deadline_slot: Slot::new(0),
@@ -284,7 +282,6 @@ impl HousekeeperTile {
         self.duties_fetch_attempt = 0;
         self.proposer_prefs.on_new_slot(slot + 1);
         self.refresh_gloas_duty_feed();
-        self.gloas_stake_poller.trigger_soon();
 
         self.fetch_duties();
         self.maybe_fetch_il();
@@ -393,6 +390,11 @@ impl Tile<HelixSpine> for HousekeeperTile {
                         {
                             self.head_block_fetches
                                 .push((data.block, req.with_timeout(HEAD_BLOCK_REQUEST_TIMEOUT)));
+                        }
+                        if chain_info.fork_at_slot(data.slot) == ForkName::Gloas &&
+                            let Ok(state_root) = data.state.parse::<B256>()
+                        {
+                            self.gloas_stake_poller.on_head_event(data.slot.as_u64(), state_root);
                         }
                         if data.slot >= self.head.0 {
                             self.head = (data.slot, data.block);

@@ -22,7 +22,7 @@ use helix_common::{
     api_provider::{ApiProvider, header_u64},
     utils::{extract_request_id, utcnow_ms, utcnow_ns},
 };
-use helix_types::{ForkName, SignedBuilderBid};
+use helix_types::{BlsPublicKeyBytes, ForkName, SignedBuilderBid};
 use http::HeaderMap;
 use ssz::Encode;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -154,12 +154,12 @@ pub(super) enum SendResult {
 
 /// What a stream sends on each tick of its [`StreamSchedule`].
 pub(super) trait ProposerStream {
-    /// `last_sent` is the block hash and value of the bid sent last, so an unchanged one is not
-    /// sent again.
+    /// `last_sent` is the block hash, value, and builder pubkey of the bid sent last, so an
+    /// unchanged one is not sent again.
     fn send_bid(
         &self,
         socket: &mut WebSocket,
-        last_sent: &mut Option<(B256, U256)>,
+        last_sent: &mut Option<(B256, U256, BlsPublicKeyBytes)>,
     ) -> impl Future<Output = SendResult> + Send;
 }
 
@@ -176,7 +176,7 @@ impl<A: Api> ProposerStream for HeaderStream<A> {
     async fn send_bid(
         &self,
         socket: &mut WebSocket,
-        last_sent: &mut Option<(B256, U256)>,
+        last_sent: &mut Option<(B256, U256, BlsPublicKeyBytes)>,
     ) -> SendResult {
         // TODO: time these
         let Ok(rx) = self.api.auctioneer_handle.get_header(self.params, self.is_mev_boost) else {
@@ -198,7 +198,10 @@ impl<A: Api> ProposerStream for HeaderStream<A> {
 
         let block_hash = *bid.block_hash();
         let value = *bid.value();
-        if last_sent.replace((block_hash, value)) == Some((block_hash, value)) {
+        let builder_pubkey = *bid.bid_data_ref().builder_pubkey;
+        if last_sent.replace((block_hash, value, builder_pubkey)) ==
+            Some((block_hash, value, builder_pubkey))
+        {
             return SendResult::Skipped;
         }
 
@@ -209,7 +212,6 @@ impl<A: Api> ProposerStream for HeaderStream<A> {
         let proposer_fee_recipient = ep.fee_recipient;
         let block_number = ep.block_number;
         let extra_data = ep.extra_data.to_vec();
-        let builder_pubkey = *bid.bid_data_ref().builder_pubkey;
 
         // TODO: time these
         let signed_bid =

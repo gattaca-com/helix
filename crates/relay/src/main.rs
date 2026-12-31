@@ -34,7 +34,7 @@ use helix_relay::{
     TopBidTile, UdpTopBidTile, spawn_tokio_monitoring, spine_epoch_path, start_admin_service,
     start_api_service, start_db_service,
 };
-use helix_types::{BlsKeypair, BlsPublicKeyBytes};
+use helix_types::BlsKeypair;
 use tikv_jemallocator::Jemalloc;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info};
@@ -140,8 +140,7 @@ async fn run(
     .await?;
     let db_handle = DbHandle::new(db_request_sender, db_batch_request_sender);
     let relay_signing_context = Arc::new(RelaySigningContext::new(keypair, chain_info.clone()));
-    let relay_pubkey = BlsPublicKeyBytes::from(relay_signing_context.keypair.pk.serialize());
-    let mapped_keypairs = config.gloas.load_mapped_keypairs(&relay_pubkey)?;
+    let mapped_keypairs = config.gloas.load_mapped_keypairs(&relay_signing_context.pubkey)?;
     let gloas_builder_identity = Arc::new(GloasBuilderIdentity::with_mapped(
         relay_signing_context.keypair.clone(),
         mapped_keypairs,

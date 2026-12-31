@@ -15,11 +15,11 @@ use helix_common::{
 };
 use helix_tcp_types::{BidSubmissionFlags, BidSubmissionHeader};
 use helix_types::{
-    BidAdjustmentData, BidTrace, BlockMergingDataV2, BlockValidationError, BlsPublicKeyBytes,
-    BuilderBid, Compression, ExecutionPayload, ForkName, GetPayloadResponse, GloasBidSubmission,
-    GloasBidType, MergeType, PayloadAndBlobs, PayloadBidData, PayloadBidDataRef,
-    SignedBidSubmissionFulu, SignedBlindedBeaconBlock, Slot, Submission, SubmissionVersion,
-    VersionedSignedProposal, gloas::GloasBlock, mock_public_key_bytes,
+    BidAdjustmentData, BidTrace, BidTypeError, BlockMergingDataV2, BlockValidationError,
+    BlsPublicKeyBytes, BuilderBid, Compression, ExecutionPayload, ForkName, GetPayloadResponse,
+    GloasBidSubmission, GloasBidType, MergeType, PayloadAndBlobs, PayloadBidData,
+    PayloadBidDataRef, SignedBidSubmissionFulu, SignedBlindedBeaconBlock, Slot, Submission,
+    SubmissionVersion, VersionedSignedProposal, gloas::GloasBlock, mock_public_key_bytes,
 };
 use http::{
     HeaderMap, HeaderValue,
@@ -33,8 +33,9 @@ use uuid::Uuid;
 use crate::{
     SubmissionDataWithSpan,
     api::{
-        HEADER_API_KEY, HEADER_API_TOKEN, HEADER_HYDRATE, HEADER_IS_MERGEABLE, HEADER_MERGE_TYPE,
-        HEADER_PESSIMISTIC, HEADER_SEQUENCE, HEADER_WITH_ADJUSTMENTS, proposer::ProposerApiError,
+        HEADER_API_KEY, HEADER_API_TOKEN, HEADER_BID_TYPE, HEADER_HYDRATE, HEADER_IS_MERGEABLE,
+        HEADER_MERGE_TYPE, HEADER_PESSIMISTIC, HEADER_SEQUENCE, HEADER_WITH_ADJUSTMENTS,
+        proposer::ProposerApiError,
     },
     auctioneer::MergeResult,
     gossip::BroadcastPayloadParams,
@@ -130,8 +131,13 @@ impl InternalBidSubmissionHeader {
     pub fn from_http_headers(
         submission_id: Uuid,
         headers: http::header::HeaderMap,
-        bid_type: GloasBidType,
-    ) -> Self {
+    ) -> Result<Self, BidTypeError> {
+        let bid_type = match headers.get(HEADER_BID_TYPE) {
+            None => GloasBidType::Trusted,
+            Some(val) => {
+                GloasBidType::from_header_value(val.to_str().map_err(|_| BidTypeError::Invalid)?)?
+            }
+        };
         let mut flags = BidSubmissionFlags::default().with_bid_type(bid_type);
         if matches!(headers.get(HEADER_WITH_ADJUSTMENTS), Some(header) if header == HeaderValue::from_static("true"))
         {
@@ -181,7 +187,7 @@ impl InternalBidSubmissionHeader {
             .and_then(|key| key.to_str().map(ArrayStr::from_str_truncate).ok())
             .unwrap_or_default();
 
-        Self {
+        Ok(Self {
             submission_id,
             sequence_number,
             has_sequence_number,
@@ -191,7 +197,7 @@ impl InternalBidSubmissionHeader {
             compression,
             api_key,
             ..Default::default()
-        }
+        })
     }
 
     fn merge_type_from_headers(
@@ -317,7 +323,7 @@ pub struct SubmissionPayload {
     pub parent_beacon_block_root: Option<B256>,
 }
 
-const WEI_PER_GWEI: u64 = 1_000_000_000;
+pub(crate) const WEI_PER_GWEI: u64 = 1_000_000_000;
 
 pub fn execution_payment_gwei(value: U256) -> u64 {
     (value / U256::from(WEI_PER_GWEI)).saturating_to::<u64>()
@@ -380,9 +386,20 @@ impl GloasPayload {
         Self { submission, bid, bid_type, receive_ns, fee_recipient }
     }
 
-    /// See [`PayloadEntry::matches_bid_trace`].
+    /// See [`PayloadEntry::matches_bid_trace`]. Partial trustless rebids keep the same execution
+    /// payload while changing the CL bid value (or funding submission key).
     pub fn matches_bid_trace(&self, bid_trace: &BidTrace, bid_type: GloasBidType) -> bool {
-        self.bid_type == bid_type && self.submission.bid_trace().eq_except_builder(bid_trace)
+        if self.bid_type != bid_type {
+            return false;
+        }
+        match bid_type {
+            GloasBidType::TrustlessPartial => {
+                self.submission.bid_trace().eq_except_builder_and_value(bid_trace)
+            }
+            GloasBidType::Trusted | GloasBidType::TrustlessFull => {
+                self.submission.bid_trace().eq_except_builder(bid_trace)
+            }
+        }
     }
 }
 
@@ -617,9 +634,9 @@ pub enum Event {
     /// Gloas (ePBS) analogue of `GetHeader`.
     GetExecutionPayloadBid {
         params: GetExecutionPayloadBidParams,
-        /// The block hash and value of the bid a stream last sent. A top bid that still matches
-        /// it is `BidUnchanged`, answered without signing a bid.
-        last_sent: Option<(B256, U256)>,
+        /// The block hash, value, and builder pubkey of the bid a stream last sent. A top bid
+        /// that still matches it is `BidUnchanged`, answered without signing a bid.
+        last_sent: Option<(B256, U256, BlsPublicKeyBytes)>,
         res_tx: oneshot::Sender<GetExecutionPayloadBidResult>,
         span: tracing::Span,
     },

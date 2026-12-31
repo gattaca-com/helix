@@ -543,12 +543,10 @@ pub fn bid_slot(bid: &[u8]) -> u64 {
     ExecutionPayloadBidView::slot(bid)
 }
 
-pub fn bid_value(bid: &[u8]) -> u64 {
-    u64::from_le_bytes(bid[172..180].try_into().expect("8 bytes"))
-}
-
-pub fn set_bid_builder_index(bid: &mut [u8], builder_index: u64) {
+pub fn set_bid_fields(bid: &mut [u8], builder_index: u64, value: u64, execution_payment: u64) {
     bid[156..164].copy_from_slice(&builder_index.to_le_bytes());
+    bid[172..180].copy_from_slice(&value.to_le_bytes());
+    bid[180..188].copy_from_slice(&execution_payment.to_le_bytes());
 }
 
 pub struct GloasBlock<'a>(&'a [u8]);

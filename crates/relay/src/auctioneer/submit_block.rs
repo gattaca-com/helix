@@ -20,7 +20,7 @@ use crate::{
         context::{Context, send_submission_result},
         types::{GloasPayload, PayloadEntry, QuarantinedPayload, SlotData, SubmissionData},
     },
-    simulator::{PaymentCheck, SimPriority, ValidationRequest, ValidationResult},
+    simulator::{SimPriority, ValidationRequest, ValidationResult},
     spine::{
         HelixSpineProducers,
         messages::{BidUpdate, SimUpdate},
@@ -42,7 +42,7 @@ impl<B: BidAdjustor> Context<B> {
 
         trace!("validating submission");
         let start_val = Nanos::now();
-        let payload_attributes =
+        let (payload_attributes, payment_check) =
             match self.validate_submission(submission_data, &builder_info, slot_data) {
                 Ok(v) => v,
                 Err(e) => {
@@ -97,7 +97,11 @@ impl<B: BidAdjustor> Context<B> {
 
         // Sorted before hydrating so the top bid update does not wait on the
         // payload: `validate_submission` already checked it can be hydrated.
-        let (optimistic_version, is_top_bid) = if self.sims.accept_optimistic() &&
+        // `trustless-full` bids risk relay CL stake, so require simulation to confirm EL payment
+        // to the relay wallet before entering the auction.
+        let (optimistic_version, is_top_bid) = if submission_data.bid_type !=
+            GloasBidType::TrustlessFull &&
+            self.sims.accept_optimistic() &&
             !self.failsafe_triggered.load(Ordering::Relaxed) &&
             is_trusted_claim &&
             self.should_process_optimistically(
@@ -164,7 +168,8 @@ impl<B: BidAdjustor> Context<B> {
             SignedBidSubmission::Gloas(new) => {
                 if let Some(stored) = self.gloas_payloads.get_for_reveal(&bid.block_hash) &&
                     stored.submission.bid_trace().builder_pubkey == bid.builder_pubkey &&
-                    stored.bid_type == submission_data.bid_type
+                    stored.bid_type == submission_data.bid_type &&
+                    stored.submission.bid_trace().value == bid.value
                 {
                     *new = stored.submission.clone();
                     maybe_tx_root = None;
@@ -191,17 +196,6 @@ impl<B: BidAdjustor> Context<B> {
             tracing::field::display(submission.bid_trace().builder_pubkey),
         );
         span.record("builder_id", tracing::field::display(builder_info.builder_id()));
-
-        let payment_check = match submission_data.bid_type {
-            GloasBidType::Trusted => PaymentCheck::Proposer,
-            GloasBidType::TrustlessFull => PaymentCheck::Recipient(
-                self.config
-                    .gloas
-                    .relay_payment_wallet
-                    .expect("validated relay_payment_wallet for trustless-full"),
-            ),
-            GloasBidType::TrustlessPartial => PaymentCheck::Skip,
-        };
 
         let req = ValidationRequest {
             priority: sim_priority(is_top_bid, is_optimistic),

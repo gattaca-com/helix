@@ -403,7 +403,12 @@ impl Simulators {
                 Some(SimulationResultInner {
                     submission_ref: req.submission_ref,
                     optimistic_version: req.optimistic_version(),
-                    bid: Some(Bid::new(req.version, &req.submission, req.parent_beacon_block_root)),
+                    bid: Some(Bid::new(
+                        req.version,
+                        &req.submission,
+                        req.parent_beacon_block_root,
+                        req.payment_check.bid_type(),
+                    )),
                     result: result.map(|()| req.trace),
                     submission_id: req.submission_id,
                     // Never dispatched: zero skips sim telemetry in `emit_sim_outcome`.
@@ -1289,5 +1294,17 @@ mod tests {
 
         assert!(request.decoder_params.is_none());
         assert_eq!(request.signed_bid_submission, submission.as_ssz_bytes());
+    }
+
+    #[test]
+    fn seen_blocks_isolates_payment_modes() {
+        let (mut pool, _tile) = Simulators::new(vec![]);
+        let hash = B256::repeat_byte(0x42);
+        let recipient = PaymentCheck::Recipient(Address::repeat_byte(0x77));
+        pool.seen_blocks.insert((hash, PaymentCheck::Skip), SeenBlock::Done(Ok(())));
+
+        assert!(pool.seen_blocks.contains_key(&(hash, PaymentCheck::Skip)));
+        assert!(!pool.seen_blocks.contains_key(&(hash, PaymentCheck::Proposer)));
+        assert!(!pool.seen_blocks.contains_key(&(hash, recipient)));
     }
 }

@@ -146,6 +146,14 @@ async fn validate(
             }
         };
     metrics::sim_lap("decode_submission", t);
+    if payment != PaymentCheck::Proposer && gloas.is_none() {
+        return finish(
+            "validate",
+            "bad_request",
+            start,
+            bad_request("payment override headers require a Gloas submission".to_string()),
+        );
+    }
 
     run_validation(state, "validate", start, move |validator| {
         validator.validate_with_payment(

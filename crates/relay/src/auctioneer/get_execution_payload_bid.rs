@@ -1,5 +1,6 @@
 use alloy_primitives::{B256, U256};
 use helix_common::{ForkKey, api::proposer_api::GetExecutionPayloadBidParams};
+use helix_types::{BidTrace, BlsPublicKeyBytes, GloasBidType};
 use tokio::sync::oneshot;
 use tracing::warn;
 
@@ -16,33 +17,40 @@ impl<B: BidAdjustor> Context<B> {
     pub(super) fn handle_get_execution_payload_bid(
         &self,
         params: GetExecutionPayloadBidParams,
-        last_sent: Option<(B256, U256)>,
+        last_sent: Option<(B256, U256, BlsPublicKeyBytes)>,
         slot_data: &SlotData,
         res_tx: oneshot::Sender<GetExecutionPayloadBidResult>,
     ) {
         let result = check_execution_payload_bid_liveness(&params, slot_data).and_then(|fork| {
-            let best_block_hash =
-                self.bid_sorter.get_header(&fork).ok_or(ProposerApiError::NoBidPrepared)?;
+            let top = *self.bid_sorter.top_bid(&fork).ok_or(ProposerApiError::NoBidPrepared)?;
             let entry =
-                self.gloas_payloads.get(&best_block_hash).ok_or(ProposerApiError::NoBidPrepared)?;
-            let merged = (!entry.bid_type.is_trustless())
+                self.gloas_payloads.get(&top.block_hash).ok_or(ProposerApiError::NoBidPrepared)?;
+            let merged = (!top.bid_type.is_trustless())
                 .then(|| self.block_merger.gloas_header(entry))
                 .flatten()
                 .and_then(|block_hash| self.gloas_payloads.get(&block_hash));
-            let served = merged.unwrap_or(entry);
-            let trace = served.submission.bid_trace();
-            if last_sent == Some((trace.block_hash, trace.value)) {
+            let (served, bid_type, builder_pubkey, value) = match merged {
+                Some(m) => {
+                    let t = m.submission.bid_trace();
+                    (m, GloasBidType::Trusted, t.builder_pubkey, t.value)
+                }
+                None => (entry, top.bid_type, top.builder_pubkey, top.value),
+            };
+            let block_hash = served.submission.bid_trace().block_hash;
+            if last_sent == Some((block_hash, value, builder_pubkey)) {
                 return Err(ProposerApiError::BidUnchanged);
             }
             let signed_bid = self.gloas_builder_identity.sign_bid_for(
                 &served.bid,
-                served.bid_type,
-                &trace.builder_pubkey,
+                bid_type,
+                &builder_pubkey,
+                value,
                 &self.chain_info,
             )?;
+            let trace = BidTrace { builder_pubkey, value, ..served.submission.bid_trace().clone() };
             Ok(ServedGloasBid {
                 signed_bid,
-                trace: trace.clone(),
+                trace,
                 block_number: served.submission.block_number(),
                 extra_data: served.submission.extra_data().to_vec(),
             })
@@ -87,13 +95,18 @@ pub(super) fn check_execution_payload_bid_liveness(
 #[cfg(test)]
 mod tests {
     use alloy_primitives::B256;
-    use helix_common::{PayloadAttributesUpdate, chain_info::ChainInfo};
+    use helix_common::{
+        PayloadAttributesUpdate,
+        beacon::types::{BeaconBuilder, BuilderStatus, BuilderSummary},
+        chain_info::ChainInfo,
+    };
     use helix_types::{
-        BlsPublicKeyBytes, Domain, ForkName, GloasBidType, SignedRoot, Slot, TestRandomSeed,
+        BlsKeypair, BlsPublicKeyBytes, Domain, ForkName, GloasBidType, SignedRoot, Slot,
+        TestRandomSeed,
     };
 
     use super::*;
-    use crate::auctioneer::{GloasBuilderIdentity, IdentityStanding, types::GloasPayload};
+    use crate::auctioneer::{GloasBuilderIdentity, types::GloasPayload};
 
     const BID_SLOT: u64 = 1;
 
@@ -197,11 +210,16 @@ mod tests {
         }
     }
 
-    fn bid_identity(builder_index: u64) -> GloasBuilderIdentity {
-        helix_common::utils::install_default_crypto_provider();
-        let identity = GloasBuilderIdentity::new(helix_types::BlsKeypair::random());
-        identity.set_builder_index(Some(builder_index));
-        identity
+    fn summary(kp: &BlsKeypair, index: u64, balance: u64) -> BuilderSummary {
+        BuilderSummary {
+            index,
+            status: BuilderStatus::Active,
+            builder: BeaconBuilder {
+                pubkey: BlsPublicKeyBytes::from(kp.pk.serialize()),
+                version: 0,
+                balance,
+            },
+        }
     }
 
     fn gloas_payload(
@@ -224,7 +242,8 @@ mod tests {
         payload.parent_hash = ExecutionBlockHash(parent_hash);
         payload.slot_number = Slot::new(BID_SLOT);
         let mut trace = BidTrace::test_random();
-        trace.value = alloy_primitives::U256::from(value);
+        trace.block_hash = block_hash;
+        trace.value = U256::from(value);
         let submission = SignedBidSubmissionGloas {
             message: GloasBidTrace { trace, parent_block_root: parent_root },
             execution_payload: Arc::new(payload),
@@ -244,120 +263,67 @@ mod tests {
     }
 
     #[test]
-    fn the_signed_bid_uses_the_entrys_data_and_our_identity() {
-        let chain_info = ChainInfo::default();
-        let block_hash = B256::repeat_byte(0x99);
-        let parent_hash = B256::repeat_byte(0x11);
-        let parent_root = B256::repeat_byte(0x22);
-        let fee_recipient = alloy_primitives::Address::repeat_byte(0x44);
-        let entry = gloas_payload(
-            block_hash,
-            parent_hash,
-            parent_root,
-            42_000_000_000,
-            fee_recipient,
-            GloasBidType::Trusted,
-        );
-        let identity = bid_identity(7);
-
-        let signed_bid = <helix_types::SignedExecutionPayloadBid as ssz::Decode>::from_ssz_bytes(
-            &identity.sign_bid(&entry.bid, &chain_info).unwrap(),
-        )
-        .expect("the signed bid decodes as the consensus type");
-
-        assert_eq!(signed_bid.message.block_hash.0, block_hash);
-        assert_eq!(signed_bid.message.parent_block_hash.0, parent_hash);
-        assert_eq!(signed_bid.message.parent_block_root, parent_root);
-        assert_eq!(signed_bid.message.builder_index, 7);
-        assert_eq!(signed_bid.message.value, 0, "the proposer is paid in-block");
-        assert_eq!(signed_bid.message.execution_payment, 42, "wei converts to gwei");
-        assert_eq!(
-            signed_bid.message.fee_recipient, fee_recipient,
-            "consensus pays any enshrined amount here, so it must be the proposer's",
-        );
-
-        let domain = chain_info.domain_at(Domain::BeaconBuilder, signed_bid.message.slot);
-        assert!(
-            signed_bid
-                .signature
-                .verify(&identity.keypair.pk, signed_bid.message.signing_root(domain))
-        );
-    }
-
-    #[test]
-    fn trustless_full_and_partial_set_cl_value_and_use_expected_signing_identity() {
+    fn signing_modes_and_partial_rebids_patch_value_and_signer() {
         helix_common::utils::install_default_crypto_provider();
         let chain_info = ChainInfo::default();
         let fee_recipient = alloy_primitives::Address::repeat_byte(0x44);
-        let relay_kp = helix_types::BlsKeypair::random();
-        let mapped_kp = helix_types::BlsKeypair::random();
+        let (relay_kp, mapped_a_kp, mapped_b_kp) =
+            (BlsKeypair::random(), BlsKeypair::random(), BlsKeypair::random());
+        let (sub_a, sub_b) =
+            (BlsPublicKeyBytes::from([1u8; 48]), BlsPublicKeyBytes::from([2u8; 48]));
+        let identity = GloasBuilderIdentity::with_mapped(relay_kp.clone(), vec![
+            (sub_a, mapped_a_kp.clone()),
+            (sub_b, mapped_b_kp.clone()),
+        ]);
+        identity.update_standings(
+            0,
+            &[
+                summary(&relay_kp, 21, 500),
+                summary(&mapped_a_kp, 62, 500),
+                summary(&mapped_b_kp, 63, 500),
+            ],
+            &[],
+            &[],
+            100,
+        );
 
-        let full_entry = gloas_payload(
+        let entry = gloas_payload(
             B256::repeat_byte(0x99),
             B256::repeat_byte(0x11),
             B256::repeat_byte(0x22),
             42_000_000_000,
             fee_recipient,
-            GloasBidType::TrustlessFull,
-        );
-        let partial_entry = gloas_payload(
-            B256::repeat_byte(0x88),
-            B256::repeat_byte(0x11),
-            B256::repeat_byte(0x22),
-            75_000_000_000,
-            fee_recipient,
             GloasBidType::TrustlessPartial,
         );
-        let sub_pubkey = partial_entry.submission.bid_trace().builder_pubkey;
 
-        let identity = GloasBuilderIdentity::with_mapped(relay_kp.clone(), vec![(
-            sub_pubkey,
-            mapped_kp.clone(),
-        )]);
-        identity.update_standings(0, &[
-            IdentityStanding { builder_index: Some(21), active: true, spendable_gwei: 100 },
-            IdentityStanding { builder_index: Some(62), active: true, spendable_gwei: 100 },
-        ]);
+        // Partial rebids allow changing value and funding key on the same block_hash.
+        let mut raised = entry.submission.bid_trace().clone();
+        raised.builder_pubkey = sub_b;
+        raised.value = U256::from(90_000_000_000u64);
+        assert!(entry.matches_bid_trace(&raised, GloasBidType::TrustlessPartial));
+        assert!(!entry.matches_bid_trace(&raised, GloasBidType::Trusted));
 
-        let full_signed = <helix_types::SignedExecutionPayloadBid as ssz::Decode>::from_ssz_bytes(
-            &identity
-                .sign_bid_for(
-                    &full_entry.bid,
-                    GloasBidType::TrustlessFull,
-                    &full_entry.submission.bid_trace().builder_pubkey,
-                    &chain_info,
-                )
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(full_signed.message.builder_index, 21);
-        assert_eq!(full_signed.message.value, 42);
-        assert_eq!(full_signed.message.execution_payment, 0);
-        let domain = chain_info.domain_at(Domain::BeaconBuilder, full_signed.message.slot);
-        assert!(
-            full_signed.signature.verify(&relay_kp.pk, full_signed.message.signing_root(domain))
-        );
-
-        let partial_signed =
-            <helix_types::SignedExecutionPayloadBid as ssz::Decode>::from_ssz_bytes(
+        for (bid_type, sub_pk, value_wei, exp_idx, exp_val, exp_exec, exp_signer) in [
+            (GloasBidType::Trusted, sub_a, 42_000_000_000u64, 21, 0, 42, &relay_kp.pk),
+            (GloasBidType::TrustlessFull, sub_a, 42_000_000_000, 21, 42, 0, &relay_kp.pk),
+            (GloasBidType::TrustlessPartial, sub_a, 75_000_000_000, 62, 75, 0, &mapped_a_kp.pk),
+            // Same payload bytes, lowered or raised under a different mapped key:
+            (GloasBidType::TrustlessPartial, sub_b, 90_000_000_000, 63, 90, 0, &mapped_b_kp.pk),
+            (GloasBidType::TrustlessPartial, sub_a, 1_000_000_000, 62, 1, 0, &mapped_a_kp.pk),
+        ] {
+            let signed = <helix_types::SignedExecutionPayloadBid as ssz::Decode>::from_ssz_bytes(
                 &identity
-                    .sign_bid_for(
-                        &partial_entry.bid,
-                        GloasBidType::TrustlessPartial,
-                        &sub_pubkey,
-                        &chain_info,
-                    )
+                    .sign_bid_for(&entry.bid, bid_type, &sub_pk, U256::from(value_wei), &chain_info)
                     .unwrap(),
             )
             .unwrap();
-        assert_eq!(partial_signed.message.builder_index, 62);
-        assert_eq!(partial_signed.message.value, 75);
-        assert_eq!(partial_signed.message.execution_payment, 0);
-        assert!(
-            partial_signed
-                .signature
-                .verify(&mapped_kp.pk, partial_signed.message.signing_root(domain))
-        );
+            assert_eq!(signed.message.builder_index, exp_idx);
+            assert_eq!(signed.message.value, exp_val);
+            assert_eq!(signed.message.execution_payment, exp_exec);
+            assert_eq!(signed.message.fee_recipient, fee_recipient);
+            let domain = chain_info.domain_at(Domain::BeaconBuilder, signed.message.slot);
+            assert!(signed.signature.verify(exp_signer, signed.message.signing_root(domain)));
+        }
     }
 
     #[test]

@@ -654,12 +654,9 @@ impl Endpoint {
             return None;
         }
         let mut recipient_buf = [0u8; 42];
-        let mut headers = [("", ""); 4];
-        let mut len = 0;
-        headers[len] = ("Host", self.host.as_str());
-        len += 1;
-        headers[len] = ("Content-Type", content_type);
-        len += 1;
+        let mut headers =
+            [("Host", self.host.as_str()), ("Content-Type", content_type), ("", ""), ("", "")];
+        let mut len = 2;
         if high_priority {
             headers[len] = ("X-High-Priority", "true");
             len += 1;
@@ -667,12 +664,13 @@ impl Endpoint {
         match payment_check {
             PaymentCheck::Proposer => {}
             PaymentCheck::Recipient(addr) => {
-                recipient_buf[0] = b'0';
-                recipient_buf[1] = b'x';
+                recipient_buf[..2].copy_from_slice(b"0x");
                 alloy_primitives::hex::encode_to_slice(addr.as_slice(), &mut recipient_buf[2..])
                     .expect("40 hex bytes");
-                let recipient = std::str::from_utf8(&recipient_buf).expect("ascii hex");
-                headers[len] = (HEADER_SIM_PAYMENT_RECIPIENT, recipient);
+                headers[len] = (
+                    HEADER_SIM_PAYMENT_RECIPIENT,
+                    std::str::from_utf8(&recipient_buf).expect("ascii hex"),
+                );
                 len += 1;
             }
             PaymentCheck::Skip => {
@@ -725,7 +723,12 @@ impl Validation {
         record_submission_step("simulation", self.started.elapsed());
 
         let error = res.as_ref().err().cloned();
-        let bid = Bid::new(req.version, &req.submission, req.parent_beacon_block_root);
+        let bid = Bid::new(
+            req.version,
+            &req.submission,
+            req.parent_beacon_block_root,
+            req.payment_check.bid_type(),
+        );
         SimulatorMetrics::sim_builder_outcome(
             &bid.builder_pubkey.to_string(),
             req.priority.label(),

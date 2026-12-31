@@ -13,7 +13,7 @@ use helix_common::{
     record_submission_step_ns,
     utils::{avg_duration, utcnow_ns},
 };
-use helix_types::{BlsPublicKeyBytes, SignedBidSubmission, SubmissionVersion};
+use helix_types::{BlsPublicKeyBytes, GloasBidType, SignedBidSubmission, SubmissionVersion};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{info, trace};
 
@@ -30,6 +30,7 @@ pub struct Bid {
     pub parent_hash: B256,
     pub parent_root: B256,
     pub fee_recipient: Address,
+    pub bid_type: GloasBidType,
 }
 
 impl Bid {
@@ -37,6 +38,7 @@ impl Bid {
         version: SubmissionVersion,
         submission: &SignedBidSubmission,
         parent_root: B256,
+        bid_type: GloasBidType,
     ) -> Self {
         let bid_trace = submission.bid_trace();
 
@@ -50,6 +52,7 @@ impl Bid {
             parent_hash: bid_trace.parent_hash,
             parent_root,
             fee_recipient: submission.fee_recipient(),
+            bid_type,
         }
     }
 
@@ -66,6 +69,7 @@ impl Bid {
             parent_hash: bid_trace.parent_hash,
             parent_root,
             fee_recipient: submission.fee_recipient(),
+            bid_type: submission.bid_type,
         }
     }
 }
@@ -231,8 +235,12 @@ impl BidSorter {
         self.forks.get(fork).and_then(|s| s.curr_bid.as_ref().map(|b| b.value))
     }
 
+    pub fn top_bid(&self, fork: &ForkKey) -> Option<&Bid> {
+        self.forks.get(fork).and_then(|s| s.curr_bid.as_ref())
+    }
+
     pub fn get_header(&self, fork: &ForkKey) -> Option<B256> {
-        self.forks.get(fork).and_then(|s| s.curr_bid.as_ref().map(|b| b.block_hash))
+        self.top_bid(fork).map(|b| b.block_hash)
     }
 
     #[timed]
@@ -368,6 +376,7 @@ mod tests {
             parent_hash: B256::repeat_byte(1),
             parent_root: B256::ZERO,
             fee_recipient: Address::ZERO,
+            bid_type: GloasBidType::Trusted,
         }
     }
 

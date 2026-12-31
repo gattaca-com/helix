@@ -243,13 +243,16 @@ impl EnvelopeReveal {
 #[cfg(test)]
 mod tests {
     use helix_common::{
-        BeaconClientConfig, http::client::HttpClient, utils::install_default_crypto_provider,
+        BeaconClientConfig,
+        beacon::types::{BeaconBuilder, BuilderStatus, BuilderSummary},
+        http::client::HttpClient,
+        utils::install_default_crypto_provider,
     };
     use helix_types::{
-        BeaconBlockGloas, BidTrace, BlsKeypair, EmptyBlock, EthSpec, ExecutionBlockHash,
-        ExecutionPayloadGloas, GloasBidTrace, MainnetEthSpec, SignedBeaconBlockGloas,
-        SignedBidSubmissionGloas, SignedExecutionPayloadEnvelope, TestRandomSeed,
-        gloas::GloasBlock,
+        BeaconBlockGloas, BidTrace, BlsKeypair, BlsPublicKeyBytes, EmptyBlock, EthSpec,
+        ExecutionBlockHash, ExecutionPayloadGloas, GloasBidTrace, MainnetEthSpec,
+        SignedBeaconBlockGloas, SignedBidSubmissionGloas, SignedExecutionPayloadEnvelope,
+        TestRandomSeed, gloas::GloasBlock,
     };
     use httpmock::{Method::POST, Mock, MockServer};
     use ssz::{Decode, Encode};
@@ -282,10 +285,23 @@ mod tests {
             .as_ssz_bytes()
     }
 
+    fn summary(kp: &BlsKeypair, index: u64) -> BuilderSummary {
+        BuilderSummary {
+            index,
+            status: BuilderStatus::Active,
+            builder: BeaconBuilder {
+                pubkey: BlsPublicKeyBytes::from(kp.pk.serialize()),
+                version: 0,
+                balance: 100,
+            },
+        }
+    }
+
     fn identity(builder_index: u64) -> GloasBuilderIdentity {
         install_default_crypto_provider();
-        let id = GloasBuilderIdentity::new(BlsKeypair::random());
-        id.set_builder_index(Some(builder_index));
+        let kp = BlsKeypair::random();
+        let id = GloasBuilderIdentity::new(kp.clone());
+        id.update_standings(1, &[summary(&kp, builder_index)], &[], &[], 0);
         id
     }
 
@@ -325,54 +341,34 @@ mod tests {
     }
 
     #[test]
-    fn the_envelope_signature_verifies_against_our_identity() {
-        let chain_info = ChainInfo::default();
-        let identity = identity(3);
-
-        let signed_envelope = construct(&block(B256::repeat_byte(0x33), 3, B256::ZERO), &identity);
-
-        let epoch = signed_envelope.message.slot().epoch(MainnetEthSpec::slots_per_epoch());
-        let fork = chain_info.spec.fork_at_epoch(epoch);
-        assert!(signed_envelope.verify_signature(
-            &identity.keypair.pk,
-            &fork,
-            chain_info.genesis_validators_root,
-            &chain_info.spec,
-        ));
-    }
-
-    #[test]
-    fn the_envelope_signature_verifies_against_mapped_identity() {
+    fn the_envelope_signature_verifies_against_relay_and_mapped_identities() {
         install_default_crypto_provider();
         let chain_info = ChainInfo::default();
-        let relay_kp = BlsKeypair::random();
-        let mapped_kp = BlsKeypair::random();
-        let sub_pk = helix_types::BlsPublicKeyBytes::from([0xaa; 48]);
-        let identity =
-            GloasBuilderIdentity::with_mapped(relay_kp, vec![(sub_pk, mapped_kp.clone())]);
-        identity.update_standings(1, &[
-            crate::auctioneer::IdentityStanding {
-                builder_index: Some(21),
-                active: true,
-                spendable_gwei: 100,
-            },
-            crate::auctioneer::IdentityStanding {
-                builder_index: Some(62),
-                active: true,
-                spendable_gwei: 100,
-            },
-        ]);
+        let (relay_kp, mapped_kp) = (BlsKeypair::random(), BlsKeypair::random());
+        let identity = GloasBuilderIdentity::with_mapped(relay_kp.clone(), vec![(
+            BlsPublicKeyBytes::from([0xaa; 48]),
+            mapped_kp.clone(),
+        )]);
+        identity.update_standings(
+            1,
+            &[summary(&relay_kp, 3), summary(&mapped_kp, 62)],
+            &[],
+            &[],
+            0,
+        );
 
-        let signed_envelope = construct(&block(B256::repeat_byte(0x44), 62, B256::ZERO), &identity);
-
-        let epoch = signed_envelope.message.slot().epoch(MainnetEthSpec::slots_per_epoch());
-        let fork = chain_info.spec.fork_at_epoch(epoch);
-        assert!(signed_envelope.verify_signature(
-            &mapped_kp.pk,
-            &fork,
-            chain_info.genesis_validators_root,
-            &chain_info.spec,
-        ));
+        for (builder_index, pk) in [(3, &relay_kp.pk), (62, &mapped_kp.pk)] {
+            let signed_envelope =
+                construct(&block(B256::repeat_byte(0x33), builder_index, B256::ZERO), &identity);
+            let epoch = signed_envelope.message.slot().epoch(MainnetEthSpec::slots_per_epoch());
+            let fork = chain_info.spec.fork_at_epoch(epoch);
+            assert!(signed_envelope.verify_signature(
+                pk,
+                &fork,
+                chain_info.genesis_validators_root,
+                &chain_info.spec,
+            ));
+        }
     }
 
     const ENVELOPES: &str = "/eth/v1/beacon/execution_payload_envelopes";
