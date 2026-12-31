@@ -13,7 +13,7 @@ use helix_operator::OperatorPubSub;
 
 use crate::{
     api::{Api, FutureBidSubmissionResult, extract::raw_web_socket::RawWebSocket},
-    auctioneer::AuctioneerHandle,
+    auctioneer::{AuctioneerHandle, GloasBuilderIdentity},
     spine::messages::NewBidSubmission,
 };
 
@@ -29,6 +29,7 @@ pub struct BuilderApi<A: Api> {
     pub future_results: Arc<SharedVector<FutureBidSubmissionResult>>,
     pub web_socket_connections: Sender<(RawWebSocket, TopBidPrecision)>,
     pub operator_api: Option<Arc<OperatorPubSub>>,
+    pub gloas_builder_identity: Arc<GloasBuilderIdentity>,
 }
 
 impl<A: Api> BuilderApi<A> {
@@ -44,6 +45,7 @@ impl<A: Api> BuilderApi<A> {
         future_results: Arc<SharedVector<FutureBidSubmissionResult>>,
         web_socket_connections: Sender<(RawWebSocket, TopBidPrecision)>,
         operator_api: Option<Arc<OperatorPubSub>>,
+        gloas_builder_identity: Arc<GloasBuilderIdentity>,
     ) -> Self {
         Self {
             local_cache,
@@ -57,6 +59,7 @@ impl<A: Api> BuilderApi<A> {
             future_results,
             web_socket_connections,
             operator_api,
+            gloas_builder_identity,
         }
     }
 

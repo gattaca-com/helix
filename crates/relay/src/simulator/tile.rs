@@ -12,6 +12,7 @@ use flux_network::{
 };
 use helix_common::{
     SimulatorConfig,
+    api::{HEADER_SIM_PAYMENT_RECIPIENT, HEADER_SIM_SKIP_PAYMENT},
     decoder::SubmissionDecoderParams,
     http::client::HttpClient,
     metrics::SimulatorMetrics,
@@ -31,7 +32,7 @@ use uuid::Uuid;
 
 use super::{
     BlockMergeResponse, MIN_LIMIT, MergedSimulationResultInner, MergedValidationRequest,
-    SIMULATOR_REQUEST_TIMEOUT, SimResult, SimulationResultInner, SimulatorsEvent,
+    PaymentCheck, SIMULATOR_REQUEST_TIMEOUT, SimResult, SimulationResultInner, SimulatorsEvent,
     ValidationRequest,
     client::{JsonRpcRequest, SYNC_REQUEST, SimulatorClient},
     merged_block_to_submission, sim_outcome, ssz_request,
@@ -241,6 +242,7 @@ impl SimulatorTile {
                     &sim.validate_path,
                     OCTET_STREAM,
                     req.is_top_bid,
+                    req.payment_check,
                     &body,
                 )
             });
@@ -266,7 +268,14 @@ impl SimulatorTile {
             let body = serde_json::to_vec(&JsonRpcRequest::new(method, &json_req))
                 .expect("a validation request serializes");
             let sent = sim.rpc.as_mut().and_then(|endpoint| {
-                endpoint.send(&mut self.net, &sim.rpc_path, JSON, req.is_top_bid, &body)
+                endpoint.send(
+                    &mut self.net,
+                    &sim.rpc_path,
+                    JSON,
+                    req.is_top_bid,
+                    PaymentCheck::Proposer,
+                    &body,
+                )
             });
             (Route::Rpc, sent)
         };
@@ -364,7 +373,14 @@ impl SimulatorTile {
                 .as_ssz_bytes()
             };
             let sent = sim.ssz.as_mut().and_then(|endpoint| {
-                endpoint.send(&mut self.net, &sim.validate_merged_path, OCTET_STREAM, false, &body)
+                endpoint.send(
+                    &mut self.net,
+                    &sim.validate_merged_path,
+                    OCTET_STREAM,
+                    false,
+                    PaymentCheck::Proposer,
+                    &body,
+                )
             });
             (Route::Ssz, body.len(), sent)
         } else {
@@ -386,7 +402,14 @@ impl SimulatorTile {
             ))
             .expect("a validation request serializes");
             let sent = sim.rpc.as_mut().and_then(|endpoint| {
-                endpoint.send(&mut self.net, &sim.rpc_path, JSON, false, &body)
+                endpoint.send(
+                    &mut self.net,
+                    &sim.rpc_path,
+                    JSON,
+                    false,
+                    PaymentCheck::Proposer,
+                    &body,
+                )
             });
             (Route::Rpc, body.len(), sent)
         };
@@ -418,7 +441,14 @@ impl SimulatorTile {
                 continue;
             }
             let sent = sim.rpc.as_mut().and_then(|endpoint| {
-                endpoint.send(&mut self.net, &sim.rpc_path, JSON, false, SYNC_REQUEST)
+                endpoint.send(
+                    &mut self.net,
+                    &sim.rpc_path,
+                    JSON,
+                    false,
+                    PaymentCheck::Proposer,
+                    SYNC_REQUEST,
+                )
             });
             match sent {
                 Some(request) => {
@@ -517,6 +547,7 @@ impl SimulatorTile {
                 &sim.validate_path,
                 OCTET_STREAM,
                 validation.req.is_top_bid,
+                validation.req.payment_check,
                 &validation.body,
             ) {
                 entry.request = request;
@@ -616,18 +647,40 @@ impl Endpoint {
         path: &str,
         content_type: &str,
         high_priority: bool,
+        payment_check: PaymentCheck,
         body: &[u8],
     ) -> Option<RequestId> {
         if self.connected.is_empty() {
             return None;
         }
-        let headers = [
-            ("Host", self.host.as_str()),
-            ("Content-Type", content_type),
-            ("X-High-Priority", "true"),
-        ];
-        let headers = if high_priority { &headers[..] } else { &headers[..2] };
-        self.http.send(net, self.pool, "POST", path, headers, body, 0)
+        let mut recipient_buf = [0u8; 42];
+        let mut headers = [("", ""); 4];
+        let mut len = 0;
+        headers[len] = ("Host", self.host.as_str());
+        len += 1;
+        headers[len] = ("Content-Type", content_type);
+        len += 1;
+        if high_priority {
+            headers[len] = ("X-High-Priority", "true");
+            len += 1;
+        }
+        match payment_check {
+            PaymentCheck::Proposer => {}
+            PaymentCheck::Recipient(addr) => {
+                recipient_buf[0] = b'0';
+                recipient_buf[1] = b'x';
+                alloy_primitives::hex::encode_to_slice(addr.as_slice(), &mut recipient_buf[2..])
+                    .expect("40 hex bytes");
+                let recipient = std::str::from_utf8(&recipient_buf).expect("ascii hex");
+                headers[len] = (HEADER_SIM_PAYMENT_RECIPIENT, recipient);
+                len += 1;
+            }
+            PaymentCheck::Skip => {
+                headers[len] = (HEADER_SIM_SKIP_PAYMENT, "true");
+                len += 1;
+            }
+        }
+        self.http.send(net, self.pool, "POST", path, &headers[..len], body, 0)
     }
 }
 
@@ -688,6 +741,7 @@ impl Validation {
             bid: Some(bid),
             submission_id: req.submission_id,
             block_hash,
+            payment_check: req.payment_check,
             txs: res.unwrap_or_default(),
             retried: self.retried,
         };
@@ -857,6 +911,7 @@ mod tests {
             trace: Default::default(),
             receive_ns: 0,
             submission_ref: Default::default(),
+            payment_check: PaymentCheck::Proposer,
         };
         SimJob::Validate { id: 0, req, timer: SimulatorMetrics::timer("mock") }
     }

@@ -21,7 +21,7 @@ use std::{
 };
 
 use alloy_primitives::B256;
-pub use builder_identity::GloasBuilderIdentity;
+pub use builder_identity::{BidCapsResponse, GloasBuilderIdentity, IdentityStanding};
 use flux::{spine::SpineProducers as _, tile::Tile};
 use flux_profiler::timed;
 use flux_utils::SharedVector;

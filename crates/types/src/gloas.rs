@@ -325,7 +325,12 @@ impl GloasBidSubmission {
         self.bundle_section(2)
     }
 
-    pub fn unsigned_bid(&self, fee_recipient: Address, execution_payment: u64) -> Vec<u8> {
+    pub fn unsigned_bid(
+        &self,
+        fee_recipient: Address,
+        value: u64,
+        execution_payment: u64,
+    ) -> Vec<u8> {
         let payload = self.execution_payload();
         let commitments = self.commitments();
         let mut bid = Vec::with_capacity(BID_FIXED + commitments.len());
@@ -337,7 +342,7 @@ impl GloasBidSubmission {
         bid.extend_from_slice(&ExecutionPayloadView::gas_limit(payload).to_le_bytes());
         bid.extend_from_slice(&0u64.to_le_bytes());
         bid.extend_from_slice(&ExecutionPayloadView::slot_number(payload).to_le_bytes());
-        bid.extend_from_slice(&0u64.to_le_bytes());
+        bid.extend_from_slice(&value.to_le_bytes());
         bid.extend_from_slice(&execution_payment.to_le_bytes());
         bid.extend_from_slice(&(BID_FIXED as u32).to_le_bytes());
         bid.extend_from_slice(&ExecutionRequestsView::hash_tree_root(self.execution_requests()));
@@ -536,6 +541,10 @@ pub fn envelope_root(envelope: &[u8]) -> B256 {
 
 pub fn bid_slot(bid: &[u8]) -> u64 {
     ExecutionPayloadBidView::slot(bid)
+}
+
+pub fn bid_value(bid: &[u8]) -> u64 {
+    u64::from_le_bytes(bid[172..180].try_into().expect("8 bytes"))
 }
 
 pub fn set_bid_builder_index(bid: &mut [u8], builder_index: u64) {

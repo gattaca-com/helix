@@ -130,6 +130,7 @@ pub fn build_router<A: Api>(
             Route::GetTopBid => get(BuilderApi::<A>::get_top_bid),
             Route::GetTopBidV2 => get(BuilderApi::<A>::get_top_bid_v2),
             Route::PromoteBuilder => get(BuilderApi::<A>::promote_builder),
+            Route::BidCaps | Route::UltrasoundBidCaps => get(BuilderApi::<A>::get_bid_caps),
             Route::Status => get(proposer::status),
             Route::RegisterValidators => post(ProposerApi::<A>::register_validators),
             Route::GetHeader => get(ProposerApi::<A>::get_header),

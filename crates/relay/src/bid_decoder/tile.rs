@@ -19,8 +19,8 @@ use helix_common::{
     utils::utcnow_ns,
 };
 use helix_types::{
-    BidAdjustmentData, BlockMergingDataV2, BlockValidationError, BlsPublicKeyBytes, MergeType,
-    SignedBidSubmission, Slot, Submission, SubmissionVersion,
+    BidAdjustmentData, BidTypeError, BlockMergingDataV2, BlockValidationError, BlsPublicKeyBytes,
+    MergeType, SignedBidSubmission, Slot, Submission, SubmissionVersion,
 };
 use rustc_hash::FxHashMap;
 use tracing::{info, trace, warn};
@@ -288,6 +288,11 @@ impl DecoderTile {
     ) -> Result<(SubmissionData, tracing::Span), BuilderApiError> {
         record_submission_step_ns("recv_worker", trace.receive_ns.0, decode_start_ns);
         trace!("received by worker");
+        let bid_type = header
+            .flags
+            .bid_type()
+            .map_err(|_| BuilderApiError::InvalidBidType(BidTypeError::Invalid))?;
+
         let (
             submission,
             withdrawals_root,
@@ -300,6 +305,7 @@ impl DecoderTile {
             chain_info,
             config,
             header,
+            bid_type,
             expected_pubkey,
             payload,
             buffer,
@@ -315,7 +321,8 @@ impl DecoderTile {
         // Carried through raw (index-based, unexpanded) for `BlockMergingTile`, which
         // resolves tx bytes and caches blob sidecars itself when forwarding to the merge
         // builder — no need to do that work here on the submission hot path.
-        let merging_data = if config.block_merging_config.is_enabled &&
+        let merging_data = if !bid_type.is_trustless() &&
+            config.block_merging_config.is_enabled &&
             header.merge_type != MergeType::Pause &&
             !merge_data_denied
         {
@@ -341,6 +348,7 @@ impl DecoderTile {
             trace,
             decoder_params,
             is_pessimistic: header.flags.pessimistic(),
+            bid_type,
         };
 
         Ok((submission_data, tracing::Span::current()))
@@ -353,6 +361,7 @@ impl DecoderTile {
         chain_info: &ChainInfo,
         config: &RelayConfig,
         header: &InternalBidSubmissionHeader,
+        bid_type: helix_types::GloasBidType,
         expected_pubkey: Option<&BlsPublicKeyBytes>,
         payload: &[u8],
         buffer: &mut Vec<u8>,
@@ -371,6 +380,14 @@ impl DecoderTile {
     > {
         let with_mergeable_data = header.merge_type.is_some();
         let with_adjustments = header.flags.with_adjustments();
+        if bid_type.is_trustless() {
+            if with_adjustments {
+                return Err(BuilderApiError::AdjustableRequiresTrustedBid(bid_type));
+            }
+            if with_mergeable_data {
+                return Err(BuilderApiError::MergeableNotSupportedForTrustlessBid);
+            }
+        }
         let is_dehydrated = header.flags.is_dehydrated();
         let dehydrated_v2 = header.flags.dehydrated_v2();
         let merging_v2 = header.flags.merging_v2();
@@ -384,7 +401,8 @@ impl DecoderTile {
             merge_type: header.merge_type,
             with_mergeable_data,
             with_adjustments,
-            mark_all_txs_mergeable: config.block_merging_config.mark_all_txs_mergeable,
+            mark_all_txs_mergeable: !bid_type.is_trustless() &&
+                config.block_merging_config.mark_all_txs_mergeable,
             fork_name: chain_info.current_fork_name(),
         };
 

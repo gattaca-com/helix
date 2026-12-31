@@ -9,7 +9,7 @@ use helix_common::{
     metrics::{BID_ADJUSTMENT_LATENCY, HYDRATION_CACHE_HITS, SUBMISSION_REJECTS},
     record_submission_step,
 };
-use helix_types::{ForkName, SignedBidSubmission, Submission};
+use helix_types::{ForkName, GloasBidType, SignedBidSubmission, Submission};
 use tracing::{error, trace};
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
         context::{Context, send_submission_result},
         types::{GloasPayload, PayloadEntry, QuarantinedPayload, SlotData, SubmissionData},
     },
-    simulator::{SimPriority, ValidationRequest, ValidationResult},
+    simulator::{PaymentCheck, SimPriority, ValidationRequest, ValidationResult},
     spine::{
         HelixSpineProducers,
         messages::{BidUpdate, SimUpdate},
@@ -163,7 +163,8 @@ impl<B: BidAdjustor> Context<B> {
         match &mut submission {
             SignedBidSubmission::Gloas(new) => {
                 if let Some(stored) = self.gloas_payloads.get_for_reveal(&bid.block_hash) &&
-                    stored.submission.bid_trace().builder_pubkey == bid.builder_pubkey
+                    stored.submission.bid_trace().builder_pubkey == bid.builder_pubkey &&
+                    stored.bid_type == submission_data.bid_type
                 {
                     *new = stored.submission.clone();
                     maybe_tx_root = None;
@@ -191,6 +192,17 @@ impl<B: BidAdjustor> Context<B> {
         );
         span.record("builder_id", tracing::field::display(builder_info.builder_id()));
 
+        let payment_check = match submission_data.bid_type {
+            GloasBidType::Trusted => PaymentCheck::Proposer,
+            GloasBidType::TrustlessFull => PaymentCheck::Recipient(
+                self.config
+                    .gloas
+                    .relay_payment_wallet
+                    .expect("validated relay_payment_wallet for trustless-full"),
+            ),
+            GloasBidType::TrustlessPartial => PaymentCheck::Skip,
+        };
+
         let req = ValidationRequest {
             priority: sim_priority(is_top_bid, is_optimistic),
             submission_id,
@@ -207,6 +219,7 @@ impl<B: BidAdjustor> Context<B> {
             trace,
             receive_ns: trace.receive_ns.0,
             submission_ref,
+            payment_check,
         };
 
         self.send_to_sim(req, false, producers);
@@ -237,7 +250,12 @@ impl<B: BidAdjustor> Context<B> {
             SignedBidSubmission::Gloas(submission) => {
                 let fee_recipient =
                     slot_data.registration_data.entry.registration.message.fee_recipient;
-                let entry = GloasPayload::new(submission, fee_recipient, trace.receive_ns.0);
+                let entry = GloasPayload::new(
+                    submission,
+                    fee_recipient,
+                    trace.receive_ns.0,
+                    submission_data.bid_type,
+                );
                 self.record_submission(
                     SignedBidSubmission::Gloas(entry.submission.clone()),
                     trace,

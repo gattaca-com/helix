@@ -5,13 +5,13 @@ use alloy_rpc_types::beacon::relay::SignedBidSubmissionV5;
 use axum::{
     Router,
     extract::{DefaultBodyLimit, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
 };
 use helix_common::{
     FxDashSet,
-    api::builder_api::MAX_PAYLOAD_LENGTH,
+    api::{PaymentCheck, builder_api::MAX_PAYLOAD_LENGTH},
     blacklist::{DisallowListPayload, changed_disallow_hash},
     decoder::{DecoderError, SubmissionDecoder, SubmissionDecoderParams},
     simulator::{SszMergedValidationRequest, SszValidationRequest, SszValidationResponse},
@@ -105,8 +105,16 @@ fn decode_submission(
     }
 }
 
-async fn validate(State(state): State<ServerState>, body: axum::body::Bytes) -> Response {
+async fn validate(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     let start = Instant::now();
+    let payment = match PaymentCheck::from_headers(&headers) {
+        Ok(payment) => payment,
+        Err(msg) => return finish("validate", "bad_request", start, bad_request(msg.to_string())),
+    };
     let request = match SszValidationRequest::from_ssz_bytes(&body) {
         Ok(request) => request,
         Err(err) => {
@@ -140,7 +148,7 @@ async fn validate(State(state): State<ServerState>, body: axum::body::Bytes) -> 
     metrics::sim_lap("decode_submission", t);
 
     run_validation(state, "validate", start, move |validator| {
-        validator.validate(
+        validator.validate_with_payment(
             &submission.execution_payload,
             &submission.message,
             request.parent_beacon_block_root,
@@ -148,6 +156,7 @@ async fn validate(State(state): State<ServerState>, body: axum::body::Bytes) -> 
             &eblobs(&submission.blobs_bundle),
             request.apply_blacklist,
             gloas.as_ref().map(amsterdam),
+            payment,
         )
     })
     .await

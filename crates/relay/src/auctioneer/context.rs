@@ -456,6 +456,10 @@ impl<B: BidAdjustor> Context<B> {
     pub fn handle_merge_response(&mut self, response: &BlockMergeResponse) -> bool {
         let block_hash = response.execution_payload.block_hash;
         if let Some(base) = self.gloas_payloads.get(&response.base_block_hash).cloned() {
+            if base.bid_type.is_trustless() {
+                warn!(%block_hash, "ignoring merged block derived from trustless gloas base");
+                return false;
+            }
             let max = self.builder_preferences.max_execution_payment(
                 &base.submission.bid_trace().proposer_pubkey,
                 self.bid_slot.as_u64(),
@@ -465,7 +469,8 @@ impl<B: BidAdjustor> Context<B> {
                 warn!(%block_hash, "failed to prepare merged gloas payload for storage");
                 return false;
             };
-            let merged = GloasPayload::new(merged, base.fee_recipient, base.receive_ns);
+            let merged =
+                GloasPayload::new(merged, base.fee_recipient, base.receive_ns, base.bid_type);
             self.gloas_payloads.insert(block_hash, merged);
             return true;
         }

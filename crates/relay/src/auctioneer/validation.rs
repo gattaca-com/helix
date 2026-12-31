@@ -1,12 +1,12 @@
 use alloy_primitives::B256;
 use flux_profiler::timed;
 use helix_common::{BuilderInfo, ForkKey, PayloadAttributesUpdate, is_local_dev};
-use helix_types::{BlockValidationError, ForkName, Submission};
+use helix_types::{BlockValidationError, ForkName, GloasBidType, Submission};
 
 use crate::auctioneer::{
     bid_adjustor::BidAdjustor,
     context::Context,
-    types::{SlotData, SubmissionData, execution_payment_gwei},
+    types::{SlotData, SubmissionData, exact_gwei, execution_payment_gwei},
 };
 
 impl<B: BidAdjustor> Context<B> {
@@ -29,9 +29,9 @@ impl<B: BidAdjustor> Context<B> {
         // The previous Gloas generation counts too, since its payloads are still revealed.
         let bid_trace = submission.bid_trace();
         let trace_mismatch = if submission.fork_name() == ForkName::Gloas {
-            self.gloas_payloads
-                .get_for_reveal(&bid_trace.block_hash)
-                .is_some_and(|stored| !stored.matches_bid_trace(bid_trace))
+            self.gloas_payloads.get_for_reveal(&bid_trace.block_hash).is_some_and(|stored| {
+                !stored.matches_bid_trace(bid_trace, submission_data.bid_type)
+            })
         } else {
             self.payloads
                 .get(&bid_trace.block_hash)
@@ -80,6 +80,7 @@ impl<B: BidAdjustor> Context<B> {
         self.validate_submission_data(
             submission,
             submission_data.decoder_params.fork_name,
+            submission_data.bid_type,
             withdrawals_root,
             slot_data,
             payload_attributes,
@@ -94,11 +95,17 @@ impl<B: BidAdjustor> Context<B> {
         &self,
         payload: &Submission,
         decoded_fork: ForkName,
+        bid_type: GloasBidType,
         withdrawals_root: Option<B256>,
         slot_data: &SlotData,
         payload_attributes: &PayloadAttributesUpdate,
     ) -> Result<(), BlockValidationError> {
         check_submission_fork(decoded_fork, slot_data.current_fork)?;
+        if bid_type.is_trustless() && slot_data.current_fork != ForkName::Gloas {
+            return Err(BlockValidationError::TrustlessBidUnsupportedOnFork {
+                fork_name: slot_data.current_fork,
+            });
+        }
 
         // checks internal consistency of the payload
         payload.validate()?;
@@ -127,13 +134,38 @@ impl<B: BidAdjustor> Context<B> {
             });
         }
 
-        if let Some(max) = self
-            .builder_preferences
-            .max_execution_payment(&bid_trace.proposer_pubkey, self.bid_slot.as_u64())
-        {
-            let got = execution_payment_gwei(bid_trace.value);
-            if got > max {
-                return Err(BlockValidationError::ExecutionPaymentAboveMax { got, max });
+        match bid_type {
+            GloasBidType::Trusted => {
+                if let Some(max) = self
+                    .builder_preferences
+                    .max_execution_payment(&bid_trace.proposer_pubkey, self.bid_slot.as_u64())
+                {
+                    let got = execution_payment_gwei(bid_trace.value);
+                    if got > max {
+                        return Err(BlockValidationError::ExecutionPaymentAboveMax { got, max });
+                    }
+                }
+            }
+            GloasBidType::TrustlessFull => {
+                if self.config.gloas.relay_payment_wallet.is_none() {
+                    return Err(BlockValidationError::TrustlessFullNotConfigured);
+                }
+                let bid_gwei = exact_gwei(bid_trace.value)?;
+                self.gloas_builder_identity.validate_trustless_stake(
+                    bid_type,
+                    &bid_trace.builder_pubkey,
+                    self.bid_slot.as_u64(),
+                    bid_gwei,
+                )?;
+            }
+            GloasBidType::TrustlessPartial => {
+                let bid_gwei = exact_gwei(bid_trace.value)?;
+                self.gloas_builder_identity.validate_trustless_stake(
+                    bid_type,
+                    &bid_trace.builder_pubkey,
+                    self.bid_slot.as_u64(),
+                    bid_gwei,
+                )?;
             }
         }
 

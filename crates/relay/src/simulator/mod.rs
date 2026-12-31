@@ -63,6 +63,8 @@ impl SimPriority {
     }
 }
 
+pub use helix_common::api::PaymentCheck;
+
 #[derive(Debug, Clone)]
 pub struct ValidationRequest {
     /// Ingress id, copied from `SubmissionData`. Keys the sim telemetry.
@@ -81,6 +83,7 @@ pub struct ValidationRequest {
     pub trace: SubmissionTrace,
     pub receive_ns: u64,
     pub submission_ref: SubmissionRef,
+    pub payment_check: PaymentCheck,
 }
 
 pub type MergeResult = (usize, Result<Arc<BlockMergeResponse>, BlockSimError>);
@@ -189,8 +192,9 @@ pub struct Simulators {
     rx: crossbeam_channel::Receiver<SimulatorsEvent>,
     /// Sampled-so-far and seen-so-far counts per builder for the current slot.
     sample_state: FxHashMap<BlsPublicKeyBytes, SampleState>,
-    /// Blocks sent to a simulator this slot; resubmissions of the same block share the result.
-    seen_blocks: FxHashMap<B256, SeenBlock>,
+    /// Blocks sent to a simulator this slot; resubmissions of the same block under the same
+    /// payment mode share the result.
+    seen_blocks: FxHashMap<(B256, PaymentCheck), SeenBlock>,
     /// If we have any synced simulator
     accept_optimistic: bool,
     /// Results produced synchronously (dropped/sampled-out/drained requests,
@@ -223,6 +227,7 @@ impl SimDone {
                     submission_id: req.submission_id,
                     // Never dispatched: zero skips sim telemetry in `emit_sim_outcome`.
                     block_hash: B256::ZERO,
+                    payment_check: req.payment_check,
                     txs: Vec::new(),
                     retried: false,
                 }),
@@ -286,7 +291,7 @@ impl Simulators {
                     self.on_task_response(id, error, elapsed, started);
                     if let SimResult::Validate((_, Some(inner))) = result.as_ref() {
                         self.on_block_simulated(
-                            inner.block_hash,
+                            (inner.block_hash, inner.payment_check),
                             inner.submission_id,
                             &inner.result,
                         );
@@ -360,11 +365,11 @@ impl Simulators {
 
     fn on_block_simulated(
         &mut self,
-        block_hash: B256,
+        key: (B256, PaymentCheck),
         submission_id: Uuid,
         result: &Result<SubmissionTrace, BlockSimError>,
     ) {
-        let Some(SeenBlock::InFlight(owner, _)) = self.seen_blocks.get(&block_hash) else {
+        let Some(SeenBlock::InFlight(owner, _)) = self.seen_blocks.get(&key) else {
             return;
         };
         if *owner != submission_id {
@@ -373,9 +378,9 @@ impl Simulators {
         let outcome = || result.as_ref().map(|_| ()).map_err(Clone::clone);
         // A non-demotable failure says nothing about the block, so a resubmission simulates again.
         let prev = if result.as_ref().is_err_and(|err| !err.is_demotable()) {
-            self.seen_blocks.remove(&block_hash)
+            self.seen_blocks.remove(&key)
         } else {
-            self.seen_blocks.insert(block_hash, SeenBlock::Done(outcome()))
+            self.seen_blocks.insert(key, SeenBlock::Done(outcome()))
         };
         let Some(SeenBlock::InFlight(_, waiting)) = prev else {
             return;
@@ -403,6 +408,7 @@ impl Simulators {
                     submission_id: req.submission_id,
                     // Never dispatched: zero skips sim telemetry in `emit_sim_outcome`.
                     block_hash: B256::ZERO,
+                    payment_check: req.payment_check,
                     txs: Vec::new(),
                     retried: false,
                 }),
@@ -475,7 +481,7 @@ impl Simulators {
 
         self.local_telemetry.sims_reqs += 1;
 
-        let seen = self.seen_blocks.get_mut(req.submission.block_hash());
+        let seen = self.seen_blocks.get_mut(&(*req.submission.block_hash(), req.payment_check));
         match seen.filter(|_| req.is_trusted_claim) {
             Some(SeenBlock::InFlight(_, waiting)) => {
                 self.local_telemetry.duplicate_skipped += 1;
@@ -577,9 +583,9 @@ impl Simulators {
                 started.extend(self.spawn_sim(id, req));
             } else if let Some((req, response)) = self.merge_requests.next_req() {
                 started.extend(self.spawn_merge_sim(id, req, response));
-            } else if let Some(req) = std::iter::from_fn(|| self.superseded.pop())
-                .find(|req| !self.seen_blocks.contains_key(req.submission.block_hash()))
-            {
+            } else if let Some(req) = std::iter::from_fn(|| self.superseded.pop()).find(|req| {
+                !self.seen_blocks.contains_key(&(*req.submission.block_hash(), req.payment_check))
+            }) {
                 self.local_telemetry.superseded_sent += 1;
                 started.extend(self.spawn_sim(id, req));
             }
@@ -594,7 +600,7 @@ impl Simulators {
         let block_hash = *req.submission.block_hash();
         if req.is_trusted_claim {
             self.seen_blocks
-                .entry(block_hash)
+                .entry((block_hash, req.payment_check))
                 .or_insert_with(|| SeenBlock::InFlight(req.submission_id, Vec::new()));
         }
 
@@ -613,6 +619,7 @@ impl Simulators {
                     result: Err(BlockSimError::UnsupportedFork(fork)),
                     submission_id: req.submission_id,
                     block_hash,
+                    payment_check: req.payment_check,
                     txs: Vec::new(),
                     retried: false,
                 }),
@@ -989,6 +996,7 @@ pub struct SimulationResultInner {
     /// telemetry then.
     pub submission_id: Uuid,
     pub block_hash: B256,
+    pub payment_check: PaymentCheck,
     pub txs: Vec<TxDetail>,
     pub retried: bool,
 }

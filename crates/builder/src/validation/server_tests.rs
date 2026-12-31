@@ -6,7 +6,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use helix_common::{
-    api::builder_api::MAX_PAYLOAD_LENGTH,
+    api::{HEADER_SIM_PAYMENT_RECIPIENT, HEADER_SIM_SKIP_PAYMENT, builder_api::MAX_PAYLOAD_LENGTH},
     blacklist::DisallowListPayload,
     simulator::{SszMergedValidationRequest, SszValidationResponse, TxDetail},
 };
@@ -399,6 +399,25 @@ async fn a_fulu_request_is_still_validated() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+async fn post_with_headers(
+    fixture: &Fixture,
+    route: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (StatusCode, String) {
+    let mut builder = Request::post(route);
+    for &(name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    let response = router(fixture.validator(), 4)
+        .oneshot(builder.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
 #[test]
 fn refusing_an_unsupported_fork_cannot_demote_a_builder() {
     // `SimulatorClient::ssz_request` maps 400 to `BlockValidationFailed`, which
@@ -407,4 +426,101 @@ fn refusing_an_unsupported_fork_cannot_demote_a_builder() {
     // optimistic status.
     assert_ne!(StatusCode::NOT_IMPLEMENTED, StatusCode::BAD_REQUEST);
     assert!(!helix_common::simulator::BlockSimError::RpcError.is_demotable());
+}
+
+#[tokio::test]
+async fn payment_recipient_header_checks_relay_wallet_instead_of_proposer() {
+    let fixture = Fixture::new().await;
+    let relay_wallet = Address::repeat_byte(0x77);
+    let payment = U256::from(ETH / 2);
+    let txs = vec![signed_transfer(
+        &fixture.signers[0],
+        fixture.chain_id,
+        0,
+        relay_wallet,
+        payment,
+        100 * GWEI,
+        0,
+    )];
+    let built =
+        fixture.build_block(fixture.genesis_hash, fixture.genesis_timestamp + 12, txs, Vec::new());
+    let mut submission = fixture.submission(&built);
+    submission.message.value = payment;
+    let mut request = fixture.ssz_request(&built, false);
+    request.signed_bid_submission = fixture.encode_submission(submission);
+    let body = request.as_ssz_bytes();
+
+    // Default payment check fails because the proposer was not paid.
+    let (status, msg) = post(&fixture, "/validate", body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{msg}");
+
+    // With X-Payment-Recipient set to relay_wallet, the block passes.
+    let wallet_hex = format!("{relay_wallet:#x}");
+    let (status, msg) = post_with_headers(
+        &fixture,
+        "/validate",
+        &[(HEADER_SIM_PAYMENT_RECIPIENT, wallet_hex.as_str())],
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{msg}");
+
+    // Pointing X-Payment-Recipient at a different address rejects the block.
+    let other_hex = format!("{:#x}", Address::repeat_byte(0x88));
+    let (status, msg) = post_with_headers(
+        &fixture,
+        "/validate",
+        &[(HEADER_SIM_PAYMENT_RECIPIENT, other_hex.as_str())],
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{msg}");
+}
+
+#[tokio::test]
+async fn skip_payment_header_accepts_unpaid_block_but_still_enforces_blacklist() {
+    let fixture = Fixture::new().await;
+    let listed = Address::repeat_byte(0x9a);
+    let fixture = fixture.disallow(&[listed]);
+    let txs = vec![signed_transfer(
+        &fixture.signers[1],
+        fixture.chain_id,
+        0,
+        listed,
+        U256::from(1),
+        100 * GWEI,
+        0,
+    )];
+    let built =
+        fixture.build_block(fixture.genesis_hash, fixture.genesis_timestamp + 12, txs, Vec::new());
+    let mut submission = fixture.submission(&built);
+    submission.message.value = U256::from(ETH);
+    let encoded = fixture.encode_submission(submission);
+
+    // Without blacklist, X-Skip-Payment: true accepts an unpaid block with value > 0.
+    let mut unfiltered = fixture.ssz_request(&built, false);
+    unfiltered.apply_blacklist = false;
+    unfiltered.signed_bid_submission = encoded.clone();
+    let (status, msg) = post_with_headers(
+        &fixture,
+        "/validate",
+        &[(HEADER_SIM_SKIP_PAYMENT, "true")],
+        unfiltered.as_ssz_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{msg}");
+
+    // With blacklist enabled, X-Skip-Payment: true still rejects blacklisted interactions.
+    let mut filtering = fixture.ssz_request(&built, false);
+    filtering.apply_blacklist = true;
+    filtering.signed_bid_submission = encoded;
+    let (status, msg) = post_with_headers(
+        &fixture,
+        "/validate",
+        &[(HEADER_SIM_SKIP_PAYMENT, "true")],
+        filtering.as_ssz_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{msg}");
+    assert!(msg.contains("blacklisted"), "{msg}");
 }

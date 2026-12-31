@@ -31,7 +31,7 @@ pub use error::*;
 pub use execution_payload::*;
 pub use fields::*;
 pub use gloas::GloasBidSubmission;
-pub use helix_tcp_types::{Compression, MergeType};
+pub use helix_tcp_types::{BidTypeError, Compression, GloasBidType, MergeType};
 pub use hydration::*;
 pub use lh_kzg::{KzgCommitment, KzgProof};
 pub use lh_types::{

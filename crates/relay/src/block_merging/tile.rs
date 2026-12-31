@@ -1080,9 +1080,9 @@ mod tests {
     };
     use helix_tcp_types::{MergeType, merging::builder_to_relay::MergeTraceV1};
     use helix_types::{
-        BlockMergingDataV2, BlsPublicKeyBytes, BuilderInclusionResult, Compression, ForkName,
-        SignedBidSubmissionFulu, SubmissionVersion, TestRandomSeed,
-        dehydrated_submission_with_txs_for_test, full_tx_for_test,
+        BlockMergingDataV2, BuilderInclusionResult, Compression, ForkName, SignedBidSubmissionFulu,
+        SubmissionVersion, TestRandomSeed, dehydrated_submission_with_txs_for_test,
+        full_tx_for_test,
     };
 
     use super::*;
@@ -1215,6 +1215,7 @@ mod tests {
                 fork_name: ForkName::Deneb,
             },
             is_pessimistic: false,
+            bid_type: helix_types::GloasBidType::Trusted,
         };
         SubmissionDataWithSpan { submission_data, span: tracing::Span::none() }
     }

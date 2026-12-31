@@ -15,11 +15,11 @@ use helix_common::{
 };
 use helix_tcp_types::{BidSubmissionFlags, BidSubmissionHeader};
 use helix_types::{
-    BidAdjustmentData, BidTrace, BlockMergingDataV2, BlsPublicKeyBytes, BuilderBid, Compression,
-    ExecutionPayload, ForkName, GetPayloadResponse, GloasBidSubmission, MergeType, PayloadAndBlobs,
-    PayloadBidData, PayloadBidDataRef, SignedBidSubmissionFulu, SignedBlindedBeaconBlock, Slot,
-    Submission, SubmissionVersion, VersionedSignedProposal, gloas::GloasBlock,
-    mock_public_key_bytes,
+    BidAdjustmentData, BidTrace, BlockMergingDataV2, BlockValidationError, BlsPublicKeyBytes,
+    BuilderBid, Compression, ExecutionPayload, ForkName, GetPayloadResponse, GloasBidSubmission,
+    GloasBidType, MergeType, PayloadAndBlobs, PayloadBidData, PayloadBidDataRef,
+    SignedBidSubmissionFulu, SignedBlindedBeaconBlock, Slot, Submission, SubmissionVersion,
+    VersionedSignedProposal, gloas::GloasBlock, mock_public_key_bytes,
 };
 use http::{
     HeaderMap, HeaderValue,
@@ -127,8 +127,12 @@ versioned_struct!(InternalBidSubmissionHeader =>
 );
 
 impl InternalBidSubmissionHeader {
-    pub fn from_http_headers(submission_id: Uuid, headers: http::header::HeaderMap) -> Self {
-        let mut flags = BidSubmissionFlags::default();
+    pub fn from_http_headers(
+        submission_id: Uuid,
+        headers: http::header::HeaderMap,
+        bid_type: GloasBidType,
+    ) -> Self {
+        let mut flags = BidSubmissionFlags::default().with_bid_type(bid_type);
         if matches!(headers.get(HEADER_WITH_ADJUSTMENTS), Some(header) if header == HeaderValue::from_static("true"))
         {
             flags.set(BidSubmissionFlags::WITH_ADJUSTMENTS, true);
@@ -284,6 +288,7 @@ pub struct SubmissionData {
     pub trace: SubmissionTrace,
     pub decoder_params: SubmissionDecoderParams,
     pub is_pessimistic: bool,
+    pub bid_type: GloasBidType,
 }
 
 impl Deref for SubmissionData {
@@ -318,6 +323,15 @@ pub fn execution_payment_gwei(value: U256) -> u64 {
     (value / U256::from(WEI_PER_GWEI)).saturating_to::<u64>()
 }
 
+/// Converts a wei bid value to gwei, requiring an exact whole-gwei amount fitting in `u64`.
+pub fn exact_gwei(value: U256) -> Result<u64, BlockValidationError> {
+    let (quotient, remainder) = value.div_rem(U256::from(WEI_PER_GWEI));
+    if !remainder.is_zero() {
+        return Err(BlockValidationError::BidValueNotWholeGwei { value });
+    }
+    u64::try_from(quotient).map_err(|_| BlockValidationError::BidValueNotWholeGwei { value })
+}
+
 /// The fields of a Gloas block the reveal decision and envelope need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SeenBlock {
@@ -342,25 +356,33 @@ impl SeenBlock {
 pub struct GloasPayload {
     pub submission: GloasBidSubmission,
     pub bid: Vec<u8>,
+    pub bid_type: GloasBidType,
     /// Relay receive time of the submission, or of a merge's base.
     pub receive_ns: u64,
     pub fee_recipient: Address,
 }
 
 impl GloasPayload {
-    pub fn new(submission: GloasBidSubmission, fee_recipient: Address, receive_ns: u64) -> Self {
-        // The proposer is paid in-block, so the enshrined `value` stays 0.
-        let execution_payment = execution_payment_gwei(submission.bid_trace().value);
-        // The proposer's, not the payload's: the builder keeps the coinbase and pays
-        // the proposer in-block, and consensus pays any enshrined amount to whatever
-        // this names. Announcing the coinbase names the builder.
-        let bid = submission.unsigned_bid(fee_recipient, execution_payment);
-        Self { submission, bid, receive_ns, fee_recipient }
+    pub fn new(
+        submission: GloasBidSubmission,
+        fee_recipient: Address,
+        receive_ns: u64,
+        bid_type: GloasBidType,
+    ) -> Self {
+        let gwei = execution_payment_gwei(submission.bid_trace().value);
+        let (value, execution_payment) = match bid_type {
+            GloasBidType::Trusted => (0, gwei),
+            GloasBidType::TrustlessFull | GloasBidType::TrustlessPartial => (gwei, 0),
+        };
+        // The proposer's, not the payload's: consensus pays any enshrined `value` to
+        // `fee_recipient`, and for trusted bids the builder keeps coinbase and pays in-block.
+        let bid = submission.unsigned_bid(fee_recipient, value, execution_payment);
+        Self { submission, bid, bid_type, receive_ns, fee_recipient }
     }
 
     /// See [`PayloadEntry::matches_bid_trace`].
-    pub fn matches_bid_trace(&self, bid_trace: &BidTrace) -> bool {
-        self.submission.bid_trace().eq_except_builder(bid_trace)
+    pub fn matches_bid_trace(&self, bid_trace: &BidTrace, bid_type: GloasBidType) -> bool {
+        self.bid_type == bid_type && self.submission.bid_trace().eq_except_builder(bid_trace)
     }
 }
 

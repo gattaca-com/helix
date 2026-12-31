@@ -42,11 +42,13 @@ impl<B: BidAdjustor> Context<B> {
     /// can build a competing block on.
     pub(super) fn handle_attestation_deadline(&mut self, slot: Slot, head_root: B256) {
         let seen = self.seen_blocks.decide(slot);
-        let ours = self.gloas_builder_identity.builder_index();
         let block = match seen.as_slice() {
             [] => return,
             [block] => *block,
-            _ if seen.iter().any(|b| Some(b.bid_builder_index) == ours) => {
+            _ if seen.iter().any(|b| {
+                self.gloas_builder_identity.is_managed_builder_index(b.bid_builder_index)
+            }) =>
+            {
                 error!(%slot, ?seen, "the proposer equivocated, withholding");
                 return;
             }
@@ -55,10 +57,8 @@ impl<B: BidAdjustor> Context<B> {
                 return;
             }
         };
-        let Some(builder_index) = ours else {
-            return;
-        };
-        if block.bid_builder_index != builder_index {
+        let builder_index = block.bid_builder_index;
+        if !self.gloas_builder_identity.is_managed_builder_index(builder_index) {
             return;
         }
         if block.block_root != head_root {
@@ -70,14 +70,17 @@ impl<B: BidAdjustor> Context<B> {
             return;
         };
 
-        let envelope = signed_envelope_contents(
+        let Some(envelope) = signed_envelope_contents(
             &entry.submission,
             builder_index,
             slot,
             block,
             &self.gloas_builder_identity,
             &self.chain_info,
-        );
+        ) else {
+            error!(%slot, builder_index, "missing signing identity for managed builder index");
+            return;
+        };
         let reveal =
             EnvelopeReveal::start(&self.beacon_client, &self.beacon_addrs, envelope.into(), slot);
 
@@ -129,10 +132,15 @@ fn signed_envelope_contents(
     block: SeenBlock,
     identity: &GloasBuilderIdentity,
     chain_info: &ChainInfo,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let envelope = submission.envelope(builder_index, block.block_root, block.parent_root);
-    let signed_envelope = identity.sign_envelope(&envelope, slot.as_u64(), chain_info);
-    submission.envelope_contents(&signed_envelope)
+    let signed_envelope = identity.sign_envelope_for_builder_index(
+        builder_index,
+        &envelope,
+        slot.as_u64(),
+        chain_info,
+    )?;
+    Some(submission.envelope_contents(&signed_envelope))
 }
 
 /// Offers the envelope to the beacon nodes until one takes it. A node rejects it
@@ -274,9 +282,11 @@ mod tests {
             .as_ssz_bytes()
     }
 
-    fn identity() -> GloasBuilderIdentity {
+    fn identity(builder_index: u64) -> GloasBuilderIdentity {
         install_default_crypto_provider();
-        GloasBuilderIdentity::new(BlsKeypair::random())
+        let id = GloasBuilderIdentity::new(BlsKeypair::random());
+        id.set_builder_index(Some(builder_index));
+        id
     }
 
     fn construct(block: &[u8], identity: &GloasBuilderIdentity) -> SignedExecutionPayloadEnvelope {
@@ -289,7 +299,8 @@ mod tests {
             seen,
             identity,
             &ChainInfo::default(),
-        );
+        )
+        .expect("managed builder index resolves");
         let proofs_offset = u32::from_le_bytes(contents[4..8].try_into().unwrap()) as usize;
         SignedExecutionPayloadEnvelope::from_ssz_bytes(&contents[12..proofs_offset])
             .expect("the envelope decodes as the consensus type")
@@ -301,7 +312,7 @@ mod tests {
         let parent_root = B256::repeat_byte(0x22);
         let block = block(block_hash, 7, parent_root);
 
-        let signed_envelope = construct(&block, &identity());
+        let signed_envelope = construct(&block, &identity(7));
 
         let message = &signed_envelope.message;
         assert_eq!(message.builder_index, 7);
@@ -316,7 +327,7 @@ mod tests {
     #[test]
     fn the_envelope_signature_verifies_against_our_identity() {
         let chain_info = ChainInfo::default();
-        let identity = identity();
+        let identity = identity(3);
 
         let signed_envelope = construct(&block(B256::repeat_byte(0x33), 3, B256::ZERO), &identity);
 
@@ -324,6 +335,40 @@ mod tests {
         let fork = chain_info.spec.fork_at_epoch(epoch);
         assert!(signed_envelope.verify_signature(
             &identity.keypair.pk,
+            &fork,
+            chain_info.genesis_validators_root,
+            &chain_info.spec,
+        ));
+    }
+
+    #[test]
+    fn the_envelope_signature_verifies_against_mapped_identity() {
+        install_default_crypto_provider();
+        let chain_info = ChainInfo::default();
+        let relay_kp = BlsKeypair::random();
+        let mapped_kp = BlsKeypair::random();
+        let sub_pk = helix_types::BlsPublicKeyBytes::from([0xaa; 48]);
+        let identity =
+            GloasBuilderIdentity::with_mapped(relay_kp, vec![(sub_pk, mapped_kp.clone())]);
+        identity.update_standings(1, &[
+            crate::auctioneer::IdentityStanding {
+                builder_index: Some(21),
+                active: true,
+                spendable_gwei: 100,
+            },
+            crate::auctioneer::IdentityStanding {
+                builder_index: Some(62),
+                active: true,
+                spendable_gwei: 100,
+            },
+        ]);
+
+        let signed_envelope = construct(&block(B256::repeat_byte(0x44), 62, B256::ZERO), &identity);
+
+        let epoch = signed_envelope.message.slot().epoch(MainnetEthSpec::slots_per_epoch());
+        let fork = chain_info.spec.fork_at_epoch(epoch);
+        assert!(signed_envelope.verify_signature(
+            &mapped_kp.pk,
             &fork,
             chain_info.genesis_validators_root,
             &chain_info.spec,

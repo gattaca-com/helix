@@ -36,6 +36,7 @@ use ethrex_storage::Store;
 use ethrex_vm::{Evm, EvmError, VmDatabase};
 use helix_common::{
     FxDashSet, PAYMENT_FORWARDER, PAYMENT_FORWARDER_CODE_HASH,
+    api::PaymentCheck,
     payment::multisend_paid_amount,
     payment_forwarder_recipient,
     simulator::TxDetail,
@@ -130,6 +131,7 @@ impl BlockValidator {
 
     // A request struct would read better at nine fields. That refactor touches
     // every caller, so it is not this change's job.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn validate(
         &self,
@@ -140,6 +142,30 @@ impl BlockValidator {
         blobs: &BlobsBundle,
         apply_blacklist: bool,
         amsterdam: Option<Amsterdam<'_>>,
+    ) -> Result<ExecutedBlock, ValidationError> {
+        self.validate_with_payment(
+            payload,
+            message,
+            parent_beacon_block_root,
+            requests,
+            blobs,
+            apply_blacklist,
+            amsterdam,
+            PaymentCheck::Proposer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_with_payment(
+        &self,
+        payload: &ExecutionPayloadV3,
+        message: &BidTrace,
+        parent_beacon_block_root: B256,
+        requests: &ExecutionRequestsV4,
+        blobs: &BlobsBundle,
+        apply_blacklist: bool,
+        amsterdam: Option<Amsterdam<'_>>,
+        payment: PaymentCheck,
     ) -> Result<ExecutedBlock, ValidationError> {
         let prepared =
             self.prepare(payload, message, parent_beacon_block_root, requests, amsterdam)?;
@@ -152,7 +178,15 @@ impl BlockValidator {
             self.ensure_not_blacklisted(&executed, message)?;
             t = metrics::sim_lap("blacklist", t);
         }
-        self.ensure_payment(&executed, message)?;
+        match payment {
+            PaymentCheck::Proposer => {
+                self.ensure_payment(&executed, message.proposer_fee_recipient, message.value)?;
+            }
+            PaymentCheck::Recipient(recipient) => {
+                self.ensure_payment(&executed, recipient, message.value)?;
+            }
+            PaymentCheck::Skip => {}
+        }
         metrics::sim_lap("payment", t);
         self.sink_txs(&executed, message);
         Ok(executed)
@@ -530,14 +564,15 @@ impl BlockValidator {
         Ok((receipts, tx_details, gas_used))
     }
 
-    /// The balance delta is the ground truth. It falls short when the proposer
+    /// The balance delta is the ground truth. It falls short when the recipient
     /// also spends, and then the last transaction must be a payment.
     fn ensure_payment(
         &self,
         executed: &ExecutedBlock,
-        message: &BidTrace,
+        recipient: alloy_primitives::Address,
+        value: alloy_primitives::U256,
     ) -> Result<(), ValidationError> {
-        if self.paid_by_balance(executed, message)? {
+        if self.paid_by_balance(executed, recipient, value)? {
             return Ok(());
         }
 
@@ -549,10 +584,9 @@ impl BlockValidator {
             .checked_sub(1)
             .ok_or(ValidationError::ProposerPayment)?;
 
-        let paid =
-            self.recognized_payment_at(executed, message.proposer_fee_recipient, last_ix, false)?;
+        let paid = self.recognized_payment_at(executed, recipient, last_ix, false)?;
         // The regular path is a single trailing payment for exactly the bid.
-        if paid != eu256(message.value) {
+        if paid != eu256(value) {
             return Err(ValidationError::ProposerPayment);
         }
         Ok(())
@@ -566,7 +600,7 @@ impl BlockValidator {
         message: &BidTrace,
         base_payment_tx_index: usize,
     ) -> Result<(), ValidationError> {
-        if self.paid_by_balance(executed, message)? {
+        if self.paid_by_balance(executed, message.proposer_fee_recipient, message.value)? {
             return Ok(());
         }
 
@@ -596,9 +630,10 @@ impl BlockValidator {
     fn paid_by_balance(
         &self,
         executed: &ExecutedBlock,
-        message: &BidTrace,
+        recipient: alloy_primitives::Address,
+        value: alloy_primitives::U256,
     ) -> Result<bool, ValidationError> {
-        let recipient = eaddr(message.proposer_fee_recipient);
+        let recipient = eaddr(recipient);
         let mut before = self.balance_at_parent(&executed.parent_header, recipient)?;
         let after = executed
             .account_updates
@@ -613,7 +648,7 @@ impl BlockValidator {
             }
         }
 
-        Ok(after >= before + eu256(message.value))
+        Ok(after >= before + eu256(value))
     }
 
     fn balance_at_parent(

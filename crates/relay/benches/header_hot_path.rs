@@ -7,7 +7,7 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use helix_common::{SubmissionTrace, chain_info::ChainInfo, signing::RelaySigningContext};
 use helix_relay::{GloasBuilderIdentity, GloasPayload, PayloadEntry, resign_builder_bid};
 use helix_types::{
-    BlsKeypair, ForkName, GloasBidSubmission, GloasBidTrace, SignedBidSubmissionFulu,
+    BlsKeypair, ForkName, GloasBidSubmission, GloasBidTrace, GloasBidType, SignedBidSubmissionFulu,
     SignedBidSubmissionGloas, Slot, SubmissionVersion, ssz_json,
 };
 use ssz::Encode;
@@ -59,14 +59,14 @@ fn hot_path(c: &mut Criterion) {
     group.bench_function("gloas", |b| {
         b.iter_batched(
             || gloas.clone(),
-            |s| GloasPayload::new(s, Address::ZERO),
+            |s| GloasPayload::new(s, Address::ZERO, 0, GloasBidType::Trusted),
             BatchSize::SmallInput,
         )
     });
     group.finish();
 
     let fulu_entry = fulu_entry(fulu, withdrawals_root);
-    let gloas_entry = GloasPayload::new(gloas, Address::ZERO);
+    let gloas_entry = GloasPayload::new(gloas, Address::ZERO, 0, GloasBidType::Trusted);
     let fulu_signed = || {
         let bid = black_box(&fulu_entry).clone().into_builder_bid_slow();
         resign_builder_bid(bid, &signing, ForkName::Fulu)

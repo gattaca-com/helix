@@ -22,7 +22,7 @@ use tokio::sync::mpsc::{Receiver, Sender as MpscSender};
 use tracing::{error, info};
 
 use crate::{
-    AuctioneerHandle, DbHandle, PostgresDatabaseService,
+    AuctioneerHandle, DbHandle, GloasBuilderIdentity, PostgresDatabaseService,
     api::{
         Api, FutureBidSubmissionResult, blacklist::BlacklistCache, builder::api::BuilderApi,
         extract::raw_web_socket::RawWebSocket, proposer::ProposerApi, router::build_router,
@@ -53,6 +53,7 @@ pub fn start_api_service<A: Api>(
     operator_api: Option<Arc<OperatorPubSub>>,
     gossip_sender: MpscSender<GossipedMessage>,
     gossip_receiver: Receiver<GossipedMessage>,
+    gloas_builder_identity: Arc<GloasBuilderIdentity>,
 ) {
     tokio::spawn(run_api_service::<A>(
         config.clone(),
@@ -73,6 +74,7 @@ pub fn start_api_service<A: Api>(
         operator_api,
         gossip_sender,
         gossip_receiver,
+        gloas_builder_identity,
     ));
 }
 
@@ -95,6 +97,7 @@ pub async fn run_api_service<A: Api>(
     operator_api: Option<Arc<OperatorPubSub>>,
     gossip_sender: MpscSender<GossipedMessage>,
     gossip_receiver: Receiver<GossipedMessage>,
+    gloas_builder_identity: Arc<GloasBuilderIdentity>,
 ) {
     let validator_preferences = proposer_api.validator_preferences.clone();
 
@@ -110,6 +113,7 @@ pub async fn run_api_service<A: Api>(
         future_results,
         web_socket_connections,
         operator_api.clone(),
+        gloas_builder_identity,
     );
     let builder_api = Arc::new(builder_api);
 

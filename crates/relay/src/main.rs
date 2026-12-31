@@ -34,7 +34,7 @@ use helix_relay::{
     TopBidTile, UdpTopBidTile, spawn_tokio_monitoring, spine_epoch_path, start_admin_service,
     start_api_service, start_db_service,
 };
-use helix_types::BlsKeypair;
+use helix_types::{BlsKeypair, BlsPublicKeyBytes};
 use tikv_jemallocator::Jemalloc;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info};
@@ -140,8 +140,12 @@ async fn run(
     .await?;
     let db_handle = DbHandle::new(db_request_sender, db_batch_request_sender);
     let relay_signing_context = Arc::new(RelaySigningContext::new(keypair, chain_info.clone()));
-    let gloas_builder_identity =
-        Arc::new(GloasBuilderIdentity::new(relay_signing_context.keypair.clone()));
+    let relay_pubkey = BlsPublicKeyBytes::from(relay_signing_context.keypair.pk.serialize());
+    let mapped_keypairs = config.gloas.load_mapped_keypairs(&relay_pubkey)?;
+    let gloas_builder_identity = Arc::new(GloasBuilderIdentity::with_mapped(
+        relay_signing_context.keypair.clone(),
+        mapped_keypairs,
+    ));
 
     let relay_network_api =
         RelayNetworkManager::new(config.relay_network.clone(), relay_signing_context.clone());
@@ -302,6 +306,7 @@ async fn run(
             operator_api.clone(),
             gossip_sender,
             gossip_receiver,
+            gloas_builder_identity.clone(),
         );
 
         if let Some(port) = config.api_tile_port {
