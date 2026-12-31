@@ -345,6 +345,7 @@ pub struct SeenBlock {
     pub parent_root: B256,
     pub bid_builder_index: u64,
     pub bid_block_hash: B256,
+    pub bid_root: B256,
 }
 
 impl SeenBlock {
@@ -354,8 +355,17 @@ impl SeenBlock {
             parent_root: block.parent_root(),
             bid_builder_index: block.bid_builder_index(),
             bid_block_hash: block.bid_block_hash(),
+            bid_root: block.bid_root(),
         }
     }
+}
+
+/// Winning bid metadata recorded when signing a Gloas bid, keyed by its `bid_root` so payload
+/// reveal telemetry attributes rebids to the served builder key and value.
+#[derive(Clone, Copy)]
+pub struct ServedBidMeta {
+    pub builder_pubkey: BlsPublicKeyBytes,
+    pub value: U256,
 }
 
 #[derive(Clone)]
@@ -375,14 +385,10 @@ impl GloasPayload {
         receive_ns: u64,
         bid_type: GloasBidType,
     ) -> Self {
-        let gwei = execution_payment_gwei(submission.bid_trace().value);
-        let (value, execution_payment) = match bid_type {
-            GloasBidType::Trusted => (0, gwei),
-            GloasBidType::TrustlessFull | GloasBidType::TrustlessPartial => (gwei, 0),
-        };
         // The proposer's, not the payload's: consensus pays any enshrined `value` to
         // `fee_recipient`, and for trusted bids the builder keeps coinbase and pays in-block.
-        let bid = submission.unsigned_bid(fee_recipient, value, execution_payment);
+        // `builder_index`, `value`, and `execution_payment` are stamped when signing.
+        let bid = submission.unsigned_bid(fee_recipient, 0, 0);
         Self { submission, bid, bid_type, receive_ns, fee_recipient }
     }
 

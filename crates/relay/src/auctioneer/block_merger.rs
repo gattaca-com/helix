@@ -22,7 +22,8 @@ use tracing::{debug, error, info, trace, warn};
 use crate::{
     auctioneer::{
         BlockMergeResponse,
-        types::{GloasPayload, PayloadEntry, execution_payment_gwei},
+        types::{GloasPayload, PayloadEntry},
+        validation::check_gloas_trusted_cap,
     },
     block_merging::{merged_gloas_submission, observe_pipe},
 };
@@ -231,9 +232,7 @@ impl BlockMerger {
             MERGE_STORE.with_label_values(&["not_valuable"]).inc();
             return None;
         }
-        if max_execution_payment
-            .is_some_and(|max| execution_payment_gwei(response.proposer_value) > max)
-        {
+        if check_gloas_trusted_cap(response.proposer_value, max_execution_payment).is_err() {
             MERGE_STORE.with_label_values(&["above_max"]).inc();
             return None;
         }

@@ -41,9 +41,11 @@ type StateFetchResult = (
 );
 type StateFetchFuture = Pin<Box<dyn Future<Output = StateFetchResult> + Send>>;
 
+type HeadSnapshot = (u64, B256, B256);
+
 enum PollPhase {
     Header { client: Arc<BeaconClient>, req: Box<PendingResponse> },
-    State { state_slot: u64, fut: StateFetchFuture },
+    State { head: HeadSnapshot, fut: StateFetchFuture },
 }
 
 async fn fetch_json<T: Serialize + DeserializeOwned>(
@@ -66,8 +68,8 @@ pub(crate) struct GloasStakePoller {
     builders_body: Bytes,
     next_poll: Instant,
     beacon_offset: usize,
-    pending_head: Option<(u64, B256)>,
-    latest_head_slot: u64,
+    pending_head: Option<HeadSnapshot>,
+    latest_head: Option<HeadSnapshot>,
     phase: Option<PollPhase>,
     last_relay_status: Option<(Option<u64>, bool)>,
 }
@@ -83,21 +85,33 @@ impl GloasStakePoller {
             next_poll: Instant::now(),
             beacon_offset: 0,
             pending_head: None,
-            latest_head_slot: 0,
+            latest_head: None,
             phase: None,
             last_relay_status: None,
         }
     }
 
-    /// Triggers a direct state-root poll from a beacon head SSE event, dropping any obsolete
-    /// in-flight poll for an older slot.
-    pub fn on_head_event(&mut self, slot: u64, state_root: B256) {
-        if slot < self.latest_head_slot {
+    fn is_superseded(&self, head: HeadSnapshot) -> bool {
+        let Some((latest_slot, latest_block, latest_state)) = self.latest_head else {
+            return false;
+        };
+        head.0 < latest_slot ||
+            (head.0 == latest_slot && (head.1 != latest_block || head.2 != latest_state))
+    }
+
+    /// Triggers a direct state-root poll from a beacon head SSE event, dropping any superseded
+    /// in-flight poll (older slot or same-slot reorg to a different block/state root).
+    pub fn on_head_event(&mut self, slot: u64, block_root: B256, state_root: B256) {
+        let head = (slot, block_root, state_root);
+        if self.latest_head.is_some_and(|(latest_slot, _, _)| slot < latest_slot) ||
+            self.latest_head == Some(head)
+        {
             return;
         }
-        self.latest_head_slot = slot;
-        self.pending_head = Some((slot, state_root));
-        if matches!(self.phase, Some(PollPhase::State { state_slot, .. }) if state_slot < slot) {
+        self.latest_head = Some(head);
+        self.pending_head = Some(head);
+        if matches!(self.phase, Some(PollPhase::State { head: in_flight, .. }) if in_flight != head)
+        {
             self.phase = None;
         }
         self.next_poll = Instant::now();
@@ -128,13 +142,17 @@ impl GloasStakePoller {
                         Poll::Pending => self.phase = Some(PollPhase::Header { client, req }),
                         Poll::Ready(Ok(resp)) => {
                             let msg = resp.data.header.message;
-                            self.start_state_poll(
-                                http_client,
-                                &client,
-                                msg.slot,
-                                msg.state_root,
-                                num_beacons,
-                            );
+                            let head = (msg.slot, resp.data.root, msg.state_root);
+                            if self.is_superseded(head) {
+                                warn!(
+                                    state_slot = msg.slot,
+                                    "ignoring superseded beacon head header for Gloas stake poll"
+                                );
+                                self.on_failure(num_beacons);
+                            } else {
+                                self.latest_head = Some(head);
+                                self.start_state_poll(http_client, &client, head, num_beacons);
+                            }
                         }
                         Poll::Ready(Err(err)) => {
                             warn!(%err, "failed to fetch beacon head header for Gloas stake poll");
@@ -142,16 +160,23 @@ impl GloasStakePoller {
                         }
                     }
                 }
-                PollPhase::State { state_slot, mut fut } => {
+                PollPhase::State { head, mut fut } => {
                     let mut cx = Context::from_waker(Waker::noop());
                     match fut.as_mut().poll(&mut cx) {
-                        Poll::Pending => self.phase = Some(PollPhase::State { state_slot, fut }),
+                        Poll::Pending => self.phase = Some(PollPhase::State { head, fut }),
                         Poll::Ready((builders, payments, withdrawals)) => {
+                            if self.is_superseded(head) {
+                                self.next_poll = Instant::now();
+                                return;
+                            }
+                            let (state_slot, block_root, state_root) = head;
                             match (builders, payments, withdrawals) {
                                 (Ok(builders), Ok(payments), Ok(withdrawals)) => {
                                     let (builder_index, spendable_gwei) = identity
                                         .update_standings(
                                             state_slot,
+                                            block_root,
+                                            state_root,
                                             &builders,
                                             &payments,
                                             &withdrawals,
@@ -179,10 +204,13 @@ impl GloasStakePoller {
                                         };
                                 }
                                 (Ok(builders), payments, withdrawals) => {
-                                    // Still record `builder_index` so trusted signing initializes
-                                    // even when a beacon node
-                                    // lacks the pending-builder endpoints.
-                                    identity.update_builder_indices(&builders);
+                                    // Update only the relay's trusted index so trusted signing
+                                    // initializes against beacon nodes lacking pending-builder
+                                    // endpoints without mixing trustless wallet state.
+                                    identity.update_relay_trusted_index(
+                                        &builders,
+                                        chain_info.spec.min_deposit_amount,
+                                    );
                                     let err = payments.err().or_else(|| withdrawals.err());
                                     warn!(
                                         ?err,
@@ -207,8 +235,8 @@ impl GloasStakePoller {
         }
 
         let client = &beacon_client.beacon_clients[self.beacon_offset % num_beacons];
-        if let Some((state_slot, state_root)) = self.pending_head.take() {
-            self.start_state_poll(http_client, client, state_slot, state_root, num_beacons);
+        if let Some(head) = self.pending_head.take() {
+            self.start_state_poll(http_client, client, head, num_beacons);
             return;
         }
         match client
@@ -235,10 +263,10 @@ impl GloasStakePoller {
         &mut self,
         http_client: &HttpClient,
         client: &BeaconClient,
-        state_slot: u64,
-        state_root: B256,
+        head: HeadSnapshot,
         num_beacons: usize,
     ) {
+        let (state_slot, _, state_root) = head;
         let prefix = format!("eth/v1/beacon/states/{state_root}");
         let started = (|| {
             let url = |suffix: &str| {
@@ -263,7 +291,7 @@ impl GloasStakePoller {
             )) as StateFetchFuture)
         })();
         match started {
-            Ok(fut) => self.phase = Some(PollPhase::State { state_slot, fut }),
+            Ok(fut) => self.phase = Some(PollPhase::State { head, fut }),
             Err(err) => {
                 warn!(%err, state_slot, "failed to start Gloas stake state queries");
                 self.on_failure(num_beacons);
@@ -298,6 +326,7 @@ mod tests {
         let lighthouse = MockServer::start();
         let relay_kp = BlsKeypair::random();
         let relay_pk = BlsPublicKeyBytes::from(relay_kp.pk.serialize());
+        let block_root = B256::repeat_byte(0xcd);
         let state_root = B256::repeat_byte(0xab);
 
         let builders_body = serde_json::json!({
@@ -332,7 +361,10 @@ mod tests {
         lighthouse.mock(|when, then| {
             when.method(GET).path("/eth/v1/beacon/headers/head");
             then.status(200).json_body(serde_json::json!({
-                "data": { "header": { "message": { "slot": "445206", "state_root": format!("{state_root:#x}") } } }
+                "data": {
+                    "root": format!("{block_root:#x}"),
+                    "header": { "message": { "slot": "445206", "state_root": format!("{state_root:#x}") } }
+                }
             }));
         });
         lighthouse.mock(|when, then| {
@@ -367,7 +399,7 @@ mod tests {
         chain_info.spec.gloas_fork_epoch = Some(helix_types::Epoch::new(0));
         let identity = GloasBuilderIdentity::new(relay_kp);
         let mut poller = GloasStakePoller::new(&identity);
-        poller.on_head_event(445206, state_root);
+        poller.on_head_event(445206, block_root, state_root);
 
         let deadline = Instant::now() + Duration::from_secs(4);
         while identity.bid_caps(445207, true, None).relay.available_stake_gwei == 0 {

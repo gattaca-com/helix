@@ -36,6 +36,7 @@ struct ServerState {
 pub fn router(validator: BlockValidator, max_concurrent: usize) -> Router {
     Router::new()
         .route("/validate", post(validate))
+        .route("/validate_trustless", post(validate_trustless))
         .route("/validate_merged", post(validate_merged))
         .layer(DefaultBodyLimit::max(MAX_PAYLOAD_LENGTH))
         .with_state(ServerState {
@@ -111,23 +112,58 @@ async fn validate(
     body: axum::body::Bytes,
 ) -> Response {
     let start = Instant::now();
-    let payment = match PaymentCheck::from_headers(&headers) {
-        Ok(payment) => payment,
+    match PaymentCheck::from_headers(&headers) {
+        Ok(PaymentCheck::Proposer) => {}
+        Ok(_) => {
+            return finish(
+                "validate",
+                "bad_request",
+                start,
+                bad_request("payment override headers must use /validate_trustless".to_string()),
+            );
+        }
         Err(msg) => return finish("validate", "bad_request", start, bad_request(msg.to_string())),
-    };
-    let request = match SszValidationRequest::from_ssz_bytes(&body) {
-        Ok(request) => request,
-        Err(err) => {
-            return finish("validate", "bad_request", start, bad_request(format!("{err:?}")))
+    }
+    validate_with_mode(state, "validate", start, body, PaymentCheck::Proposer, false).await
+}
+
+async fn validate_trustless(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let start = Instant::now();
+    let payment = match PaymentCheck::from_headers(&headers) {
+        Ok(PaymentCheck::Proposer) => {
+            return finish(
+                "validate_trustless",
+                "bad_request",
+                start,
+                bad_request("/validate_trustless requires a payment override header".to_string()),
+            );
+        }
+        Ok(payment) => payment,
+        Err(msg) => {
+            return finish("validate_trustless", "bad_request", start, bad_request(msg.to_string()));
         }
     };
+    validate_with_mode(state, "validate_trustless", start, body, payment, true).await
+}
+
+async fn validate_with_mode(
+    state: ServerState,
+    route: &'static str,
+    start: Instant,
+    body: axum::body::Bytes,
+    payment: PaymentCheck,
+    require_gloas: bool,
+) -> Response {
+    let request = match SszValidationRequest::from_ssz_bytes(&body) {
+        Ok(request) => request,
+        Err(err) => return finish(route, "bad_request", start, bad_request(format!("{err:?}"))),
+    };
     if !supported_fork(&request.decoder_params) {
-        return finish(
-            "validate",
-            "unsupported_fork",
-            start,
-            unsupported_fork(&request.decoder_params),
-        );
+        return finish(route, "unsupported_fork", start, unsupported_fork(&request.decoder_params));
     }
     let t = metrics::sim_lap("decode_request", start);
     let (submission, gloas) =
@@ -135,27 +171,27 @@ async fn validate(
             Ok(Some(decoded)) => decoded,
             Ok(None) => {
                 return finish(
-                    "validate",
+                    route,
                     "dehydrated",
                     start,
                     StatusCode::FAILED_DEPENDENCY.into_response(),
                 );
             }
             Err(err) => {
-                return finish("validate", "bad_submission", start, bad_request(err.to_string()))
+                return finish(route, "bad_submission", start, bad_request(err.to_string()));
             }
         };
     metrics::sim_lap("decode_submission", t);
-    if payment != PaymentCheck::Proposer && gloas.is_none() {
+    if require_gloas && gloas.is_none() {
         return finish(
-            "validate",
+            route,
             "bad_request",
             start,
             bad_request("payment override headers require a Gloas submission".to_string()),
         );
     }
 
-    run_validation(state, "validate", start, move |validator| {
+    run_validation(state, route, start, move |validator| {
         validator.validate_with_payment(
             &submission.execution_payload,
             &submission.message,

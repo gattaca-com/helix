@@ -85,14 +85,15 @@ impl<B: BidAdjustor> Context<B> {
             EnvelopeReveal::start(&self.beacon_client, &self.beacon_addrs, envelope.into(), slot);
 
         let submission = &entry.submission;
+        let served = self.served_gloas_bids.get_for_reveal(&block.bid_root);
         let delivered = payload_from_v3(submission.payload_v3()).map(|execution_payload| {
             let trace = submission.bid_trace();
             let now = utcnow_ns();
             SavePayloadParams {
                 slot: slot.as_u64(),
-                builder_pub_key: trace.builder_pubkey,
+                builder_pub_key: served.map_or(trace.builder_pubkey, |s| s.builder_pubkey),
                 proposer_pub_key: trace.proposer_pubkey,
-                value: trace.value,
+                value: served.map_or(trace.value, |s| s.value),
                 proposer_fee_recipient: entry.fee_recipient,
                 payload: PayloadAndBlobs {
                     execution_payload: Arc::new(execution_payload),
@@ -301,7 +302,7 @@ mod tests {
         install_default_crypto_provider();
         let kp = BlsKeypair::random();
         let id = GloasBuilderIdentity::new(kp.clone());
-        id.update_standings(1, &[summary(&kp, builder_index)], &[], &[], 0);
+        id.update_standings(1, B256::ZERO, B256::ZERO, &[summary(&kp, builder_index)], &[], &[], 0);
         id
     }
 
@@ -351,6 +352,8 @@ mod tests {
         )]);
         identity.update_standings(
             1,
+            B256::ZERO,
+            B256::ZERO,
             &[summary(&relay_kp, 3), summary(&mapped_kp, 62)],
             &[],
             &[],

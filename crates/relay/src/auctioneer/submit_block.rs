@@ -260,7 +260,7 @@ impl<B: BidAdjustor> Context<B> {
                 );
                 let block_hash = entry.submission.bid_trace().block_hash;
                 if is_trusted_claim {
-                    self.gloas_payloads.insert(block_hash, entry);
+                    self.gloas_payloads.insert_if_absent(block_hash, entry);
                 } else {
                     self.quarantined_payloads
                         .insert((submission_id, block_hash), QuarantinedPayload::Gloas(entry));
@@ -354,7 +354,7 @@ impl<B: BidAdjustor> Context<B> {
                         self.payloads.insert(block_hash, entry);
                     }
                     Some(QuarantinedPayload::Gloas(entry)) => {
-                        self.gloas_payloads.insert(block_hash, entry);
+                        self.gloas_payloads.insert_if_absent(block_hash, entry);
                     }
                     None => {}
                 }

@@ -54,9 +54,13 @@ struct Wallet {
 
 #[derive(Clone, Default)]
 struct WalletState {
+    /// Most recently observed on-chain `builder_index` for this wallet. Never cleared once known
+    /// so pending payload reveals can still sign if the wallet later exits or is absent.
+    reveal_builder_index: Option<u64>,
     builder_index: Option<u64>,
     /// Gross spendable CL balance in gwei (`balance - MIN_DEPOSIT_AMOUNT - pending_payments -
-    /// pending_withdrawals`) when active with version 0; `None` when inactive or unknown.
+    /// pending_withdrawals`) when active with version 0 and meeting reserve; `None` when
+    /// inactive, under-reserve, or unknown.
     spendable_gwei: Option<u64>,
     /// In-flight trustless bid commitments: `slot` -> max signed `value` (gwei).
     commitments: FxHashMap<u64, u64>,
@@ -64,6 +68,8 @@ struct WalletState {
 
 struct StakeState {
     state_slot: u64,
+    block_root: B256,
+    state_root: B256,
     updated_at: Option<Instant>,
     /// Indexed by wallet index (`0` = relay, `1..` = deduplicated mapped staked wallets).
     wallets: Vec<WalletState>,
@@ -73,6 +79,8 @@ impl StakeState {
     fn new(wallet_count: usize) -> Self {
         Self {
             state_slot: 0,
+            block_root: B256::ZERO,
+            state_root: B256::ZERO,
             updated_at: None,
             wallets: vec![WalletState::default(); wallet_count],
         }
@@ -162,31 +170,35 @@ impl GloasBuilderIdentity {
         self.wallets.iter().map(|w| w.pubkey).collect()
     }
 
-    /// Updates `builder_index` entries from a `builders` response without publishing trustless
-    /// spendable stake, so trusted signing still initializes against beacon nodes lacking pending
-    /// builder endpoints.
-    pub fn update_builder_indices(&self, builders: &[BuilderSummary]) {
-        let mut state = self.state.write();
-        for (wallet, ws) in self.wallets.iter().zip(&mut state.wallets) {
-            if let Some(entry) = builders.iter().find(|b| b.builder.pubkey == wallet.pubkey) {
-                ws.builder_index = Some(entry.index);
-            }
+    /// Updates the relay's own trusted signing index from a `builders` response without modifying
+    /// mapped wallets or trustless spendable balances, so trusted signing still tracks relay
+    /// eligibility against beacon nodes lacking pending-builder endpoints.
+    pub fn update_relay_trusted_index(&self, builders: &[BuilderSummary], min_deposit_amount: u64) {
+        let entry = builders.iter().find(|b| b.builder.pubkey == self.wallets[0].pubkey);
+        if let Some(entry) = entry {
+            let mut state = self.state.write();
+            state.wallets[0].reveal_builder_index = Some(entry.index);
         }
-        if let Some(relay_entry) =
-            builders.iter().find(|b| b.builder.pubkey == self.wallets[0].pubkey) &&
-            relay_entry.status == BuilderStatus::Active &&
-            relay_entry.builder.version == 0
-        {
-            self.relay_builder_index.store(relay_entry.index, Ordering::Relaxed);
-        }
+        let active_index = entry.and_then(|e| {
+            (e.status == BuilderStatus::Active &&
+                e.builder.version == 0 &&
+                e.builder.balance >= min_deposit_amount)
+                .then_some(e.index)
+        });
+        self.relay_builder_index
+            .store(active_index.unwrap_or(UNRESOLVED_BUILDER_INDEX), Ordering::Relaxed);
     }
 
-    /// Applies a consistent pinned beacon-state snapshot. Ignores out-of-order older snapshots,
-    /// prunes commitments for slots `<= state_slot`, and returns the relay's
-    /// `(builder_index, spendable_gwei)`.
+    /// Applies a consistent pinned beacon-state snapshot. Ignores out-of-order older snapshots and
+    /// repeated reads of the same `(state_slot, block_root, state_root)` so a stalled beacon
+    /// cannot extend `STAKE_TTL`. Prunes commitments for slots `<= state_slot`, and returns the
+    /// relay's `(builder_index, spendable_gwei)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_standings(
         &self,
         state_slot: u64,
+        block_root: B256,
+        state_root: B256,
         builders: &[BuilderSummary],
         payments: &[BuilderPendingPayment],
         withdrawals: &[BuilderPendingWithdrawal],
@@ -194,6 +206,8 @@ impl GloasBuilderIdentity {
     ) -> (Option<u64>, Option<u64>) {
         self.update_standings_at(
             state_slot,
+            block_root,
+            state_root,
             builders,
             payments,
             withdrawals,
@@ -202,9 +216,12 @@ impl GloasBuilderIdentity {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_standings_at(
         &self,
         state_slot: u64,
+        block_root: B256,
+        state_root: B256,
         builders: &[BuilderSummary],
         payments: &[BuilderPendingPayment],
         withdrawals: &[BuilderPendingWithdrawal],
@@ -212,7 +229,12 @@ impl GloasBuilderIdentity {
         now: Instant,
     ) -> (Option<u64>, Option<u64>) {
         let mut state = self.state.write();
-        if state.updated_at.is_some() && state_slot < state.state_slot {
+        if state.updated_at.is_some() &&
+            (state_slot < state.state_slot ||
+                (state_slot == state.state_slot &&
+                    block_root == state.block_root &&
+                    state_root == state.state_root))
+        {
             let relay = &state.wallets[0];
             return (relay.builder_index, relay.spendable_gwei);
         }
@@ -224,22 +246,26 @@ impl GloasBuilderIdentity {
                 ws.spendable_gwei = None;
                 continue;
             };
+            ws.reveal_builder_index = Some(entry.index);
             ws.builder_index = Some(entry.index);
             ws.spendable_gwei = (entry.status == BuilderStatus::Active &&
                 entry.builder.version == 0)
-                .then_some(entry.builder.balance.saturating_sub(min_deposit_amount));
+                .then(|| entry.builder.balance.checked_sub(min_deposit_amount))
+                .flatten();
         }
 
         for obligation in payments.iter().map(|p| &p.withdrawal).chain(withdrawals.iter()) {
             if let Some(ws) =
-                state.wallets.iter_mut().find(|w| w.builder_index == Some(obligation.builder_index)) &&
-                let Some(spendable) = &mut ws.spendable_gwei
+                state.wallets.iter_mut().find(|w| w.builder_index == Some(obligation.builder_index))
             {
-                *spendable = spendable.saturating_sub(obligation.amount);
+                ws.spendable_gwei =
+                    ws.spendable_gwei.and_then(|s| s.checked_sub(obligation.amount));
             }
         }
 
         state.state_slot = state_slot;
+        state.block_root = block_root;
+        state.state_root = state_root;
         state.updated_at = Some(now);
 
         let relay = &state.wallets[0];
@@ -318,7 +344,7 @@ impl GloasBuilderIdentity {
     }
 
     pub fn is_managed_builder_index(&self, builder_index: u64) -> bool {
-        self.state.read().wallets.iter().any(|w| w.builder_index == Some(builder_index))
+        self.state.read().wallets.iter().any(|w| w.reveal_builder_index == Some(builder_index))
     }
 
     pub fn sign_envelope_for_builder_index(
@@ -333,7 +359,7 @@ impl GloasBuilderIdentity {
             .read()
             .wallets
             .iter()
-            .position(|w| w.builder_index == Some(builder_index))?;
+            .position(|w| w.reveal_builder_index == Some(builder_index))?;
         Some(Self::sign_with(
             &self.wallets[idx].keypair,
             gloas::envelope_root(envelope),
@@ -344,8 +370,10 @@ impl GloasBuilderIdentity {
     }
 
     /// Stamps `builder_index`, `value`, and `execution_payment` and signs an `ExecutionPayloadBid`
-    /// under the identity required by `bid_type`. For trustless bids, atomically re-checks fresh
-    /// available stake and records the in-flight commitment for `(wallet, slot)` before signing.
+    /// under the identity required by `bid_type`, returning `(signed_bid, bid_root)`. For
+    /// trustless bids, atomically verifies that the bid builds on the snapshot's head block root,
+    /// re-checks fresh available stake, and records the in-flight commitment for `(wallet, slot)`
+    /// before signing.
     pub fn sign_bid_for(
         &self,
         unsigned_bid: &[u8],
@@ -353,7 +381,7 @@ impl GloasBuilderIdentity {
         builder_pubkey: &BlsPublicKeyBytes,
         value_wei: U256,
         chain_info: &ChainInfo,
-    ) -> Result<Vec<u8>, ProposerApiError> {
+    ) -> Result<(Vec<u8>, B256), ProposerApiError> {
         self.sign_bid_for_at(
             unsigned_bid,
             bid_type,
@@ -372,7 +400,7 @@ impl GloasBuilderIdentity {
         value_wei: U256,
         chain_info: &ChainInfo,
         now: Instant,
-    ) -> Result<Vec<u8>, ProposerApiError> {
+    ) -> Result<(Vec<u8>, B256), ProposerApiError> {
         let slot = gloas::bid_slot(unsigned_bid);
         let (wallet_idx, builder_index, value, execution_payment) = match bid_type {
             GloasBidType::Trusted => {
@@ -385,7 +413,19 @@ impl GloasBuilderIdentity {
                     .ok_or(ProposerApiError::NoBidPrepared)?;
                 let value_gwei =
                     exact_gwei(value_wei).map_err(|_| ProposerApiError::NoBidPrepared)?;
+                let parent_block_root = gloas::bid_parent_block_root(unsigned_bid);
                 let mut state = self.state.write();
+                if state.block_root != parent_block_root {
+                    warn!(
+                        slot,
+                        %bid_type,
+                        bid_parent_root = %parent_block_root,
+                        snapshot_block_root = %state.block_root,
+                        state_slot = state.state_slot,
+                        "refusing to sign trustless bid whose parent root mismatches stake snapshot"
+                    );
+                    return Err(ProposerApiError::NoBidPrepared);
+                }
                 let builder_index = state.wallets[wallet_idx]
                     .builder_index
                     .ok_or(ProposerApiError::NoBidPrepared)?;
@@ -411,13 +451,10 @@ impl GloasBuilderIdentity {
 
         let mut bid = unsigned_bid.to_vec();
         gloas::set_bid_fields(&mut bid, builder_index, value, execution_payment);
-        Ok(Self::sign_with(
-            &self.wallets[wallet_idx].keypair,
-            gloas::bid_root(&bid),
-            slot,
-            &bid,
-            chain_info,
-        ))
+        let bid_root = gloas::bid_root(&bid);
+        let signed =
+            Self::sign_with(&self.wallets[wallet_idx].keypair, bid_root, slot, &bid, chain_info);
+        Ok((signed, bid_root))
     }
 
     pub fn bid_caps(
@@ -495,14 +532,11 @@ mod tests {
         }
     }
 
-    fn unsigned_bid(slot: u64) -> Vec<u8> {
+    fn unsigned_bid_on(slot: u64, parent_block_root: B256) -> Vec<u8> {
         let mut payload = ExecutionPayloadGloas::default();
         payload.slot_number = Slot::new(slot);
         let sub = SignedBidSubmissionGloas {
-            message: GloasBidTrace {
-                trace: BidTrace::test_random(),
-                parent_block_root: B256::ZERO,
-            },
+            message: GloasBidTrace { trace: BidTrace::test_random(), parent_block_root },
             execution_payload: std::sync::Arc::new(payload),
             blobs_bundle: Default::default(),
             execution_requests: Default::default(),
@@ -516,11 +550,14 @@ mod tests {
     }
 
     #[test]
-    fn standings_commitments_pruning_and_stale_expiry() {
+    fn standings_commitments_pruning_parent_check_and_stalled_expiry() {
         let chain_info = ChainInfo::default();
         let relay_kp = keypair(0);
         let identity = GloasBuilderIdentity::new(relay_kp.clone());
         let t0 = Instant::now();
+        let (b100, s100) = (B256::repeat_byte(0x10), B256::repeat_byte(0xa0));
+        let (b101, s101) = (B256::repeat_byte(0x11), B256::repeat_byte(0xa1));
+        let (b101_reorg, s101_reorg) = (B256::repeat_byte(0x12), B256::repeat_byte(0xa2));
 
         let builders = [summary(&relay_kp, 21, BuilderStatus::Active, 13 * GWEI)];
         let payments = [BuilderPendingPayment {
@@ -528,9 +565,23 @@ mod tests {
         }];
         let withdrawals = [BuilderPendingWithdrawal { amount: GWEI, builder_index: 21 }];
         // 13 - 1 (min_deposit) - 2 (payment) - 1 (withdrawal) = 9 ETH.
-        identity.update_standings_at(100, &builders, &payments, &withdrawals, GWEI, t0);
+        identity.update_standings_at(100, b100, s100, &builders, &payments, &withdrawals, GWEI, t0);
 
-        let bid_101 = unsigned_bid(101);
+        // Bid with mismatched parent_block_root is refused before signing.
+        assert!(
+            identity
+                .sign_bid_for_at(
+                    &unsigned_bid_on(101, b101),
+                    GloasBidType::TrustlessFull,
+                    &BlsPublicKeyBytes::ZERO,
+                    U256::from(GWEI) * U256::from(GWEI),
+                    &chain_info,
+                    t0,
+                )
+                .is_err()
+        );
+
+        let bid_101 = unsigned_bid_on(101, b100);
         identity
             .sign_bid_for_at(
                 &bid_101,
@@ -571,13 +622,23 @@ mod tests {
         ));
 
         // Older state_slot update is ignored; advancing to 101 prunes slot 101's commitment.
-        identity.update_standings_at(99, &[], &[], &[], GWEI, t0);
+        identity.update_standings_at(99, B256::repeat_byte(0x09), s100, &[], &[], &[], GWEI, t0);
         assert_eq!(identity.bid_caps_at(102, true, None, t0).state_slot, 100);
-        identity.update_standings_at(101, &builders, &payments, &withdrawals, GWEI, t0);
+        identity.update_standings_at(101, b101, s101, &builders, &payments, &withdrawals, GWEI, t0);
         assert_eq!(identity.bid_caps_at(102, true, None, t0).relay.available_stake_gwei, 9 * GWEI);
 
-        // After STAKE_TTL without a fresh poll, trustless caps drop to 0 and signing is refused,
-        // while builder_index remains available for reveals.
+        // Repeated reads of the same (state_slot, block_root, state_root) must NOT extend TTL.
+        let half_ttl = t0 + STAKE_TTL / 2;
+        identity.update_standings_at(
+            101,
+            b101,
+            s101,
+            &builders,
+            &payments,
+            &withdrawals,
+            GWEI,
+            half_ttl,
+        );
         let expired = t0 + STAKE_TTL + Duration::from_secs(1);
         assert_eq!(identity.bid_caps_at(102, true, None, expired).relay.available_stake_gwei, 0);
         assert!(matches!(
@@ -593,16 +654,112 @@ mod tests {
         assert!(
             identity
                 .sign_bid_for_at(
-                    &bid_101,
+                    &unsigned_bid_on(102, b101),
                     GloasBidType::TrustlessFull,
                     &BlsPublicKeyBytes::ZERO,
-                    U256::from(GWEI),
+                    U256::from(GWEI) * U256::from(GWEI),
                     &chain_info,
                     expired
                 )
                 .is_err()
         );
         assert!(identity.is_managed_builder_index(21));
+
+        // Same-slot reorg with a new (block_root, state_root) refreshes TTL and parent check.
+        identity.update_standings_at(
+            101,
+            b101_reorg,
+            s101_reorg,
+            &builders,
+            &payments,
+            &withdrawals,
+            GWEI,
+            expired,
+        );
+        assert_eq!(
+            identity.bid_caps_at(102, true, None, expired).relay.available_stake_gwei,
+            9 * GWEI
+        );
+        assert!(
+            identity
+                .sign_bid_for_at(
+                    &unsigned_bid_on(102, b101_reorg),
+                    GloasBidType::TrustlessFull,
+                    &BlsPublicKeyBytes::ZERO,
+                    U256::from(GWEI) * U256::from(GWEI),
+                    &chain_info,
+                    expired,
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn under_reserve_and_partial_inactive_block_signing_but_keep_reveal() {
+        let (relay_kp, mapped_kp) = (keypair(0), keypair(2));
+        let sub = BlsPublicKeyBytes::from([10u8; 48]);
+        let identity =
+            GloasBuilderIdentity::with_mapped(relay_kp.clone(), vec![(sub, mapped_kp.clone())]);
+        let t0 = Instant::now();
+
+        // Exact reserve (balance == min_deposit + payment) -> Some(0), trusted signing allowed.
+        let builders = [
+            summary(&relay_kp, 21, BuilderStatus::Active, 3 * GWEI),
+            summary(&mapped_kp, 62, BuilderStatus::Active, 5 * GWEI),
+        ];
+        let payments = [BuilderPendingPayment {
+            withdrawal: BuilderPendingWithdrawal { amount: 2 * GWEI, builder_index: 21 },
+        }];
+        identity.update_standings_at(
+            10,
+            B256::repeat_byte(0x01),
+            B256::repeat_byte(0x02),
+            &builders,
+            &payments,
+            &[],
+            GWEI,
+            t0,
+        );
+        assert_eq!(identity.builder_index(), Some(21));
+
+        // 1 gwei below reserve -> None, trusted signing blocked while reveal stays managed.
+        let under = [BuilderPendingPayment {
+            withdrawal: BuilderPendingWithdrawal { amount: 2 * GWEI + 1, builder_index: 21 },
+        }];
+        identity.update_standings_at(
+            11,
+            B256::repeat_byte(0x03),
+            B256::repeat_byte(0x04),
+            &builders,
+            &under,
+            &[],
+            GWEI,
+            t0,
+        );
+        assert_eq!(identity.builder_index(), None);
+        assert!(identity.is_managed_builder_index(21));
+
+        // Partial beacon response activates trusted relay index without disturbing mapped wallet,
+        // and an inactive partial response clears trusted signing while keeping reveal identity.
+        identity.update_relay_trusted_index(&builders, GWEI);
+        assert_eq!(identity.builder_index(), Some(21));
+        assert_eq!(identity.bid_caps_at(12, true, None, t0).relay.available_stake_gwei, 0);
+        assert!(
+            identity
+                .validate_trustless_stake_at(GloasBidType::TrustlessPartial, &sub, 12, 4 * GWEI, t0)
+                .is_ok()
+        );
+
+        let inactive_relay = [
+            summary(&relay_kp, 21, BuilderStatus::Exited, 3 * GWEI),
+            summary(&mapped_kp, 99, BuilderStatus::Active, 5 * GWEI),
+        ];
+        identity.update_relay_trusted_index(&inactive_relay, GWEI);
+        assert_eq!(identity.builder_index(), None);
+        assert!(identity.is_managed_builder_index(21));
+        // Mapped wallet's index was not mixed by the partial response.
+        assert!(identity.is_managed_builder_index(62));
+        assert!(!identity.is_managed_builder_index(99));
     }
 
     #[test]
@@ -620,8 +777,11 @@ mod tests {
         ]);
         assert_eq!(identity.all_staked_pubkeys().len(), 2);
 
+        let head_root = B256::repeat_byte(0x20);
         identity.update_standings(
             200,
+            head_root,
+            B256::repeat_byte(0x21),
             &[
                 summary(&relay_kp, 21, BuilderStatus::Active, 6_000),
                 summary(&mapped_kp, 62, BuilderStatus::Active, 9_000),
@@ -636,22 +796,23 @@ mod tests {
             Err(BlockValidationError::NoMappedGloasWallet)
         ));
 
-        let signed = identity
+        let (signed, bid_root) = identity
             .sign_bid_for(
-                &unsigned_bid(201),
+                &unsigned_bid_on(201, head_root),
                 GloasBidType::TrustlessPartial,
                 &sub_a,
                 U256::from(5_000u64) * U256::from(GWEI),
                 &chain_info,
             )
             .expect("sign mapped bid");
+        assert_eq!(bid_root, gloas::bid_root(&signed[100..]));
         assert_eq!(u64::from_le_bytes(signed[100 + 156..100 + 164].try_into().unwrap()), 62);
         let domain = chain_info.domain_at(Domain::BeaconBuilder, Slot::new(201));
         assert!(
             gloas::bls_verify(
                 &mapped_kp.pk.serialize(),
                 &signed[4..100],
-                gloas::signing_root(gloas::bid_root(&signed[100..]), domain),
+                gloas::signing_root(bid_root, domain),
             )
             .is_ok()
         );

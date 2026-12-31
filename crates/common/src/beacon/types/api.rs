@@ -49,6 +49,7 @@ pub enum BuilderStatus {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct BeaconHeaderData {
+    pub root: B256,
     pub header: SignedBeaconHeader,
 }
 

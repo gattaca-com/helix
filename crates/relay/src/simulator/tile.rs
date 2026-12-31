@@ -97,6 +97,7 @@ struct Simulator {
     rpc_path: String,
     ssz: Option<Endpoint>,
     validate_path: String,
+    validate_trustless_path: String,
     validate_merged_path: String,
     /// `None` while a sync poll is in flight.
     next_sync: Option<Instant>,
@@ -173,6 +174,9 @@ impl SimulatorTile {
                     validate_path: ssz_url
                         .map(|url| Endpoint::path(&format!("{url}/validate")))
                         .unwrap_or_default(),
+                    validate_trustless_path: ssz_url
+                        .map(|url| Endpoint::path(&format!("{url}/validate_trustless")))
+                        .unwrap_or_default(),
                     validate_merged_path: ssz_url
                         .map(|url| Endpoint::path(&format!("{url}/validate_merged")))
                         .unwrap_or_default(),
@@ -236,10 +240,16 @@ impl SimulatorTile {
                 &req.inclusion_list,
                 &req.submission,
             );
+            let path = match req.payment_check {
+                PaymentCheck::Proposer => sim.validate_path.as_str(),
+                PaymentCheck::Recipient(_) | PaymentCheck::Skip => {
+                    sim.validate_trustless_path.as_str()
+                }
+            };
             let sent = sim.ssz.as_mut().and_then(|endpoint| {
                 endpoint.send(
                     &mut self.net,
-                    &sim.validate_path,
+                    path,
                     OCTET_STREAM,
                     req.is_top_bid,
                     req.payment_check,
@@ -542,9 +552,15 @@ impl SimulatorTile {
                 continue;
             }
             // A refused send leaves `resend` set, and the sweep below fails the entry.
+            let path = match validation.req.payment_check {
+                PaymentCheck::Proposer => sim.validate_path.as_str(),
+                PaymentCheck::Recipient(_) | PaymentCheck::Skip => {
+                    sim.validate_trustless_path.as_str()
+                }
+            };
             if let Some(request) = endpoint.send(
                 &mut self.net,
-                &sim.validate_path,
+                path,
                 OCTET_STREAM,
                 validation.req.is_top_bid,
                 validation.req.payment_check,
@@ -949,6 +965,27 @@ mod tests {
             SimulatorsEvent::SyncStatus { reported: Some(synced), .. } => Some(synced),
             _ => None,
         }
+    }
+
+    #[test]
+    fn trustless_validation_uses_dedicated_route_including_retries() {
+        let ssz = mock_simulator(|path, nth| {
+            assert_eq!(path, "/validate_trustless");
+            if nth == 0 { (424, "") } else { (200, "") }
+        });
+        let (mut tile, jobs, done) = tile(mock_simulator(|_, _| (500, "")), Some(ssz));
+        assert!(turn_until(&mut tile, &done, synced));
+        while tile.sims[0].ssz.as_ref().unwrap().connected.is_empty() {
+            tile.poll();
+        }
+
+        let SimJob::Validate { id, mut req, timer } = validation() else { unreachable!() };
+        req.payment_check = PaymentCheck::Recipient(alloy_primitives::Address::repeat_byte(0x11));
+        jobs.send(SimJob::Validate { id, req, timer }).unwrap();
+        let result = turn_until(&mut tile, &done, validated);
+
+        assert!(result.retried);
+        assert!(result.result.is_ok());
     }
 
     #[test]

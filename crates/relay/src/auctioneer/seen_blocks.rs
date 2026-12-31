@@ -56,6 +56,7 @@ mod tests {
             parent_root: B256::ZERO,
             bid_builder_index: 1,
             bid_block_hash: B256::repeat_byte(0xaa),
+            bid_root: B256::repeat_byte(0xbb),
         }
     }
 

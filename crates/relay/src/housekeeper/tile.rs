@@ -394,7 +394,11 @@ impl Tile<HelixSpine> for HousekeeperTile {
                         if chain_info.fork_at_slot(data.slot) == ForkName::Gloas &&
                             let Ok(state_root) = data.state.parse::<B256>()
                         {
-                            self.gloas_stake_poller.on_head_event(data.slot.as_u64(), state_root);
+                            self.gloas_stake_poller.on_head_event(
+                                data.slot.as_u64(),
+                                data.block,
+                                state_root,
+                            );
                         }
                         if data.slot >= self.head.0 {
                             self.head = (data.slot, data.block);

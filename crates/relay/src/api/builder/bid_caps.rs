@@ -85,6 +85,8 @@ mod tests {
         ]);
         identity.update_standings(
             445206,
+            alloy_primitives::B256::ZERO,
+            alloy_primitives::B256::ZERO,
             &[
                 BuilderSummary {
                     index: 21,

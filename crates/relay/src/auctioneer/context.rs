@@ -47,8 +47,8 @@ use crate::{
         gloas_payload::EnvelopeReveal,
         seen_blocks::SeenBlocks,
         types::{
-            GloasPayload, PayloadEntry, PendingPayload, QuarantinedPayload, SlotData,
-            SubmissionRef, SubmissionRefKind,
+            GloasPayload, PayloadEntry, PendingPayload, QuarantinedPayload, ServedBidMeta,
+            SlotData, SubmissionRef, SubmissionRefKind,
         },
     },
     simulator::{
@@ -66,6 +66,8 @@ pub struct SlotContext {
     pub hydration_cache: HydrationCache,
     pub payloads: FxHashMap<B256, PayloadEntry>,
     pub gloas_payloads: PayloadStore<GloasPayload>,
+    /// Keyed by signed `ExecutionPayloadBid` root, rotated with `gloas_payloads`.
+    pub served_gloas_bids: PayloadStore<ServedBidMeta>,
     /// Awaiting simulation. Block hash in the key: adjustments may reuse the submission id.
     pub quarantined_payloads: FxHashMap<(Uuid, B256), QuarantinedPayload>,
     pub block_merger: BlockMerger,
@@ -91,6 +93,12 @@ impl<T> PayloadStore<T> {
 
     pub fn insert(&mut self, block_hash: B256, entry: T) {
         self.current.insert(block_hash, entry);
+    }
+
+    /// Inserts only if `key` is not already stored in the current slot, preserving previously
+    /// validated payload bytes when a same-hash rebid arrives.
+    pub fn insert_if_absent(&mut self, key: B256, entry: T) {
+        self.current.entry(key).or_insert(entry);
     }
 
     /// The current auction's payloads only: a bid is served from this slot.
@@ -197,6 +205,7 @@ impl<B: BidAdjustor> Context<B> {
                 Default::default(),
             ),
             gloas_payloads: PayloadStore::with_capacity(EXPECTED_PAYLOADS_PER_SLOT),
+            served_gloas_bids: PayloadStore::with_capacity(64),
             quarantined_payloads: FxHashMap::with_capacity_and_hasher(
                 EXPECTED_PAYLOADS_PER_SLOT,
                 Default::default(),
@@ -361,6 +370,7 @@ impl<B: BidAdjustor> Context<B> {
 
         if !self.payloads.is_empty() ||
             !self.gloas_payloads.is_empty() ||
+            !self.served_gloas_bids.is_empty() ||
             !self.quarantined_payloads.is_empty()
         {
             // here we need to deallocate a lot of data, taking more than 1s on busy slots
@@ -375,6 +385,7 @@ impl<B: BidAdjustor> Context<B> {
                 FxHashMap::with_capacity_and_hasher(EXPECTED_PAYLOADS_PER_SLOT, Default::default()),
             );
             let gloas_payloads_to_drop = self.gloas_payloads.rotate(EXPECTED_PAYLOADS_PER_SLOT);
+            let served_gloas_bids_to_drop = self.served_gloas_bids.rotate(64);
             let quarantined_to_drop = std::mem::replace(
                 &mut self.quarantined_payloads,
                 FxHashMap::with_capacity_and_hasher(EXPECTED_PAYLOADS_PER_SLOT, Default::default()),
@@ -392,6 +403,7 @@ impl<B: BidAdjustor> Context<B> {
                 let start = Instant::now();
                 drop(payloads_to_drop);
                 drop(gloas_payloads_to_drop);
+                drop(served_gloas_bids_to_drop);
                 drop(quarantined_to_drop);
                 info!("dropped {} payloads in {:?}", to_drop, start.elapsed())
             });

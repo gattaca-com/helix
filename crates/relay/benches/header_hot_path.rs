@@ -58,6 +58,8 @@ fn hot_path(c: &mut Criterion) {
     let withdrawals_root = fulu.withdrawals_root();
     identity.update_standings(
         0,
+        B256::ZERO,
+        B256::ZERO,
         &[BuilderSummary {
             index: 2,
             status: BuilderStatus::Active,
@@ -102,6 +104,7 @@ fn hot_path(c: &mut Criterion) {
                 &chain_info,
             )
             .unwrap()
+            .0
     };
 
     let mut group = c.benchmark_group("get_header_ssz");

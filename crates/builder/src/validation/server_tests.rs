@@ -463,14 +463,30 @@ async fn payment_override_headers_apply_on_gloas_and_reject_on_fulu() {
 
     let wallet_hex = format!("{relay_wallet:#x}");
     let other_hex = format!("{:#x}", Address::repeat_byte(0x88));
-    for (headers, expected) in [
-        (&[][..], StatusCode::BAD_REQUEST),
-        (&[(HEADER_SIM_PAYMENT_RECIPIENT, wallet_hex.as_str())][..], StatusCode::OK),
-        (&[(HEADER_SIM_PAYMENT_RECIPIENT, other_hex.as_str())][..], StatusCode::BAD_REQUEST),
-        (&[(HEADER_SIM_SKIP_PAYMENT, "true")][..], StatusCode::OK),
+    // `/validate` checks proposer payment and rejects payment override headers.
+    for (route, headers, expected) in [
+        ("/validate", &[][..], StatusCode::BAD_REQUEST),
+        (
+            "/validate",
+            &[(HEADER_SIM_PAYMENT_RECIPIENT, wallet_hex.as_str())][..],
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/validate", &[(HEADER_SIM_SKIP_PAYMENT, "true")][..], StatusCode::BAD_REQUEST),
+        ("/validate_trustless", &[][..], StatusCode::BAD_REQUEST),
+        (
+            "/validate_trustless",
+            &[(HEADER_SIM_PAYMENT_RECIPIENT, wallet_hex.as_str())][..],
+            StatusCode::OK,
+        ),
+        (
+            "/validate_trustless",
+            &[(HEADER_SIM_PAYMENT_RECIPIENT, other_hex.as_str())][..],
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/validate_trustless", &[(HEADER_SIM_SKIP_PAYMENT, "true")][..], StatusCode::OK),
     ] {
-        let (status, msg) = post_with_headers(&fixture, "/validate", headers, body.clone()).await;
-        assert_eq!(status, expected, "{headers:?}: {msg}");
+        let (status, msg) = post_with_headers(&fixture, route, headers, body.clone()).await;
+        assert_eq!(status, expected, "{route} {headers:?}: {msg}");
     }
 
     // X-Skip-Payment still enforces the blacklist on Gloas.
@@ -492,7 +508,7 @@ async fn payment_override_headers_apply_on_gloas_and_reject_on_fulu() {
     bl_req.apply_blacklist = true;
     let (status, msg) = post_with_headers(
         &fixture,
-        "/validate",
+        "/validate_trustless",
         &[(HEADER_SIM_SKIP_PAYMENT, "true")],
         bl_req.as_ssz_bytes(),
     )
@@ -507,7 +523,7 @@ async fn payment_override_headers_apply_on_gloas_and_reject_on_fulu() {
     let fulu_body = fulu_fixture.ssz_request(&fulu_built, true).as_ssz_bytes();
     let (status, msg) = post_with_headers(
         &fulu_fixture,
-        "/validate",
+        "/validate_trustless",
         &[(HEADER_SIM_SKIP_PAYMENT, "true")],
         fulu_body,
     )

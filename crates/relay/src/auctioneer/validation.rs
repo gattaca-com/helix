@@ -188,7 +188,10 @@ impl<B: BidAdjustor> Context<B> {
 
 /// On Gloas, absent `max_execution_payment` disables trusted EL payments; exact wei comparison
 /// ensures flooring cannot admit an over-cap bid.
-fn check_gloas_trusted_cap(value: U256, max_gwei: Option<u64>) -> Result<(), BlockValidationError> {
+pub(super) fn check_gloas_trusted_cap(
+    value: U256,
+    max_gwei: Option<u64>,
+) -> Result<(), BlockValidationError> {
     let max = max_gwei.unwrap_or(0);
     let max_wei = U256::from(max) * U256::from(WEI_PER_GWEI);
     if value > max_wei {

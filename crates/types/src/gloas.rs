@@ -543,6 +543,10 @@ pub fn bid_slot(bid: &[u8]) -> u64 {
     ExecutionPayloadBidView::slot(bid)
 }
 
+pub fn bid_parent_block_root(bid: &[u8]) -> B256 {
+    B256::from_slice(&bid[32..64])
+}
+
 pub fn set_bid_fields(bid: &mut [u8], builder_index: u64, value: u64, execution_payment: u64) {
     bid[156..164].copy_from_slice(&builder_index.to_le_bytes());
     bid[172..180].copy_from_slice(&value.to_le_bytes());
@@ -580,6 +584,10 @@ impl<'a> GloasBlock<'a> {
 
     pub fn bid_builder_index(&self) -> u64 {
         ExecutionPayloadBidView::builder_index(self.bid())
+    }
+
+    pub fn bid_root(&self) -> B256 {
+        bid_root(self.bid())
     }
 
     pub fn block_root(&self) -> B256 {

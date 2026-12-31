@@ -9,13 +9,14 @@ use crate::{
     auctioneer::{
         bid_adjustor::BidAdjustor,
         context::Context,
-        types::{GetExecutionPayloadBidResult, ServedGloasBid, SlotData},
+        types::{GetExecutionPayloadBidResult, ServedBidMeta, ServedGloasBid, SlotData},
+        validation::check_gloas_trusted_cap,
     },
 };
 
 impl<B: BidAdjustor> Context<B> {
     pub(super) fn handle_get_execution_payload_bid(
-        &self,
+        &mut self,
         params: GetExecutionPayloadBidParams,
         last_sent: Option<(B256, U256, BlsPublicKeyBytes)>,
         slot_data: &SlotData,
@@ -25,10 +26,16 @@ impl<B: BidAdjustor> Context<B> {
             let top = *self.bid_sorter.top_bid(&fork).ok_or(ProposerApiError::NoBidPrepared)?;
             let entry =
                 self.gloas_payloads.get(&top.block_hash).ok_or(ProposerApiError::NoBidPrepared)?;
+            let max_trusted = self
+                .builder_preferences
+                .max_execution_payment(slot_data.proposer_pubkey(), slot_data.bid_slot.as_u64());
             let merged = (!top.bid_type.is_trustless())
                 .then(|| self.block_merger.gloas_header(entry))
                 .flatten()
-                .and_then(|block_hash| self.gloas_payloads.get(&block_hash));
+                .and_then(|block_hash| self.gloas_payloads.get(&block_hash))
+                .filter(|m| {
+                    check_gloas_trusted_cap(m.submission.bid_trace().value, max_trusted).is_ok()
+                });
             let (served, bid_type, builder_pubkey, value) = match merged {
                 Some(m) => {
                     let t = m.submission.bid_trace();
@@ -36,11 +43,15 @@ impl<B: BidAdjustor> Context<B> {
                 }
                 None => (entry, top.bid_type, top.builder_pubkey, top.value),
             };
+            if bid_type == GloasBidType::Trusted {
+                check_gloas_trusted_cap(value, max_trusted)
+                    .map_err(|_| ProposerApiError::NoBidPrepared)?;
+            }
             let block_hash = served.submission.bid_trace().block_hash;
             if last_sent == Some((block_hash, value, builder_pubkey)) {
                 return Err(ProposerApiError::BidUnchanged);
             }
-            let signed_bid = self.gloas_builder_identity.sign_bid_for(
+            let (signed_bid, bid_root) = self.gloas_builder_identity.sign_bid_for(
                 &served.bid,
                 bid_type,
                 &builder_pubkey,
@@ -48,12 +59,10 @@ impl<B: BidAdjustor> Context<B> {
                 &self.chain_info,
             )?;
             let trace = BidTrace { builder_pubkey, value, ..served.submission.bid_trace().clone() };
-            Ok(ServedGloasBid {
-                signed_bid,
-                trace,
-                block_number: served.submission.block_number(),
-                extra_data: served.submission.extra_data().to_vec(),
-            })
+            let block_number = served.submission.block_number();
+            let extra_data = served.submission.extra_data().to_vec();
+            self.served_gloas_bids.insert(bid_root, ServedBidMeta { builder_pubkey, value });
+            Ok(ServedGloasBid { signed_bid, trace, block_number, extra_data })
         });
         let _ = res_tx.send(result);
     }
@@ -275,8 +284,11 @@ mod tests {
             (sub_a, mapped_a_kp.clone()),
             (sub_b, mapped_b_kp.clone()),
         ]);
+        let parent_root = B256::repeat_byte(0x22);
         identity.update_standings(
             0,
+            parent_root,
+            B256::repeat_byte(0x33),
             &[
                 summary(&relay_kp, 21, 500),
                 summary(&mapped_a_kp, 62, 500),
@@ -290,7 +302,7 @@ mod tests {
         let entry = gloas_payload(
             B256::repeat_byte(0x99),
             B256::repeat_byte(0x11),
-            B256::repeat_byte(0x22),
+            parent_root,
             42_000_000_000,
             fee_recipient,
             GloasBidType::TrustlessPartial,
@@ -311,12 +323,14 @@ mod tests {
             (GloasBidType::TrustlessPartial, sub_b, 90_000_000_000, 63, 90, 0, &mapped_b_kp.pk),
             (GloasBidType::TrustlessPartial, sub_a, 1_000_000_000, 62, 1, 0, &mapped_a_kp.pk),
         ] {
+            let (signed_bytes, bid_root) = identity
+                .sign_bid_for(&entry.bid, bid_type, &sub_pk, U256::from(value_wei), &chain_info)
+                .unwrap();
             let signed = <helix_types::SignedExecutionPayloadBid as ssz::Decode>::from_ssz_bytes(
-                &identity
-                    .sign_bid_for(&entry.bid, bid_type, &sub_pk, U256::from(value_wei), &chain_info)
-                    .unwrap(),
+                &signed_bytes,
             )
             .unwrap();
+            assert_eq!(bid_root, tree_hash::TreeHash::tree_hash_root(&signed.message));
             assert_eq!(signed.message.builder_index, exp_idx);
             assert_eq!(signed.message.value, exp_val);
             assert_eq!(signed.message.execution_payment, exp_exec);
