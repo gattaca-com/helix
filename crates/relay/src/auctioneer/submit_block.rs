@@ -172,6 +172,7 @@ impl<B: BidAdjustor> Context<B> {
             SignedBidSubmission::Gloas(new) => {
                 if let Some(stored) = self.gloas_payloads.get_for_reveal(&bid.block_hash) &&
                     stored.verified &&
+                    stored.submission.message.parent_block_root == new.message.parent_block_root &&
                     stored.submission.bid_trace().builder_pubkey == bid.builder_pubkey &&
                     stored.bid_type == submission_data.bid_type &&
                     stored.submission.bid_trace().value == bid.value

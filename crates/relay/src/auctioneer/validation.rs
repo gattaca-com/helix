@@ -31,8 +31,10 @@ impl<B: BidAdjustor> Context<B> {
         // The previous Gloas generation counts too, since its payloads are still revealed.
         let bid_trace = submission.bid_trace();
         let trace_mismatch = if submission.fork_name() == ForkName::Gloas {
+            let parent_root = submission.parent_block_root().unwrap_or_default();
             self.gloas_payloads.get_for_reveal(&bid_trace.block_hash).is_some_and(|stored| {
-                stored.verified && !stored.matches_bid_trace(bid_trace, submission_data.bid_type)
+                stored.verified &&
+                    !stored.matches_bid_trace(bid_trace, parent_root, submission_data.bid_type)
             })
         } else {
             self.payloads

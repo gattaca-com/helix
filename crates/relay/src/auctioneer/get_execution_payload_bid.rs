@@ -30,11 +30,13 @@ impl<B: BidAdjustor> Context<B> {
                 .builder_preferences
                 .max_execution_payment(slot_data.proposer_pubkey(), slot_data.bid_slot.as_u64());
             let merged = (!top.bid_type.is_trustless())
-                .then(|| self.block_merger.gloas_header(entry))
+                .then(|| self.block_merger.gloas_header(entry, fork.parent_root))
                 .flatten()
                 .and_then(|block_hash| self.gloas_payloads.get(&block_hash))
                 .filter(|m| {
-                    check_gloas_trusted_cap(m.submission.bid_trace().value, max_trusted).is_ok()
+                    m.submission.message.parent_block_root == fork.parent_root &&
+                        check_gloas_trusted_cap(m.submission.bid_trace().value, max_trusted)
+                            .is_ok()
                 });
             let (served, bid_type, builder_pubkey, value) = match merged {
                 Some(m) => {
@@ -43,6 +45,9 @@ impl<B: BidAdjustor> Context<B> {
                 }
                 None => (entry, top.bid_type, top.builder_pubkey, top.value),
             };
+            if served.submission.message.parent_block_root != fork.parent_root {
+                return Err(ProposerApiError::NoBidPrepared);
+            }
             if bid_type == GloasBidType::Trusted {
                 check_gloas_trusted_cap(value, max_trusted)
                     .map_err(|_| ProposerApiError::NoBidPrepared)?;
@@ -308,12 +313,18 @@ mod tests {
             GloasBidType::TrustlessPartial,
         );
 
-        // Partial rebids allow changing value and funding key on the same block_hash.
+        // Partial rebids allow changing value and funding key on the same block_hash, but must
+        // keep the same beacon parent_block_root.
         let mut raised = entry.submission.bid_trace().clone();
         raised.builder_pubkey = sub_b;
         raised.value = U256::from(90_000_000_000u64);
-        assert!(entry.matches_bid_trace(&raised, GloasBidType::TrustlessPartial));
-        assert!(!entry.matches_bid_trace(&raised, GloasBidType::Trusted));
+        assert!(entry.matches_bid_trace(&raised, parent_root, GloasBidType::TrustlessPartial));
+        assert!(!entry.matches_bid_trace(
+            &raised,
+            B256::repeat_byte(0xff),
+            GloasBidType::TrustlessPartial
+        ));
+        assert!(!entry.matches_bid_trace(&raised, parent_root, GloasBidType::Trusted));
 
         for (bid_type, sub_pk, value_wei, exp_idx, exp_val, exp_exec, exp_signer) in [
             (GloasBidType::Trusted, sub_a, 42_000_000_000u64, 21, 0, 42, &relay_kp.pk),

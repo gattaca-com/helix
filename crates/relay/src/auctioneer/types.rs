@@ -395,9 +395,17 @@ impl GloasPayload {
     }
 
     /// See [`PayloadEntry::matches_bid_trace`]. Partial trustless rebids keep the same execution
-    /// payload while changing the CL bid value (or funding submission key).
-    pub fn matches_bid_trace(&self, bid_trace: &BidTrace, bid_type: GloasBidType) -> bool {
-        if self.bid_type != bid_type {
+    /// payload while changing the CL bid value (or funding submission key); beacon parent root
+    /// must always match.
+    pub fn matches_bid_trace(
+        &self,
+        bid_trace: &BidTrace,
+        parent_block_root: B256,
+        bid_type: GloasBidType,
+    ) -> bool {
+        if self.bid_type != bid_type ||
+            self.submission.message.parent_block_root != parent_block_root
+        {
             return false;
         }
         match bid_type {

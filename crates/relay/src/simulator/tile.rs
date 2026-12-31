@@ -32,8 +32,8 @@ use uuid::Uuid;
 
 use super::{
     BlockMergeResponse, MIN_LIMIT, MergedSimulationResultInner, MergedValidationRequest,
-    PaymentCheck, SIMULATOR_REQUEST_TIMEOUT, SimResult, SimulationResultInner, SimulatorsEvent,
-    ValidationRequest,
+    PaymentCheck, SIMULATOR_REQUEST_TIMEOUT, SeenBlockKey, SimResult, SimulationResultInner,
+    SimulatorsEvent, ValidationRequest,
     client::{JsonRpcRequest, SYNC_REQUEST, SimulatorClient},
     merged_block_to_submission, sim_outcome, ssz_request,
 };
@@ -760,8 +760,7 @@ impl Validation {
             bid: Some(bid),
             submission_id: req.submission_id,
             block_hash,
-            payment_check: req.payment_check,
-            bid_value: bid.value,
+            seen_key: SeenBlockKey::from_request(&req),
             txs: res.unwrap_or_default(),
             retried: self.retried,
         };
