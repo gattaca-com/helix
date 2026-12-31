@@ -1,14 +1,11 @@
 use std::{
-    future::Future,
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll, Waker},
+    task::Poll,
     time::{Duration, Instant},
 };
 
 use alloy_primitives::B256;
 use bytes::Bytes;
-use futures::future::join3;
 use helix_common::{
     beacon::{
         MultiBeaconClient,
@@ -34,30 +31,42 @@ const STAKE_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const STAKE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const STAKE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-type StateFetchResult = (
-    Result<Vec<BuilderSummary>, HttpClientError>,
-    Result<Vec<BuilderPendingPayment>, HttpClientError>,
-    Result<Vec<BuilderPendingWithdrawal>, HttpClientError>,
-);
-type StateFetchFuture = Pin<Box<dyn Future<Output = StateFetchResult> + Send>>;
-
 type HeadSnapshot = (u64, B256, B256);
+
+#[allow(clippy::large_enum_variant)]
+enum PendingField<T> {
+    Pending(PendingResponse),
+    Done(Result<T, HttpClientError>),
+}
+
+impl<T: Serialize + DeserializeOwned> PendingField<T> {
+    fn poll(&mut self) -> bool {
+        if let Self::Pending(req) = self &&
+            let Poll::Ready(res) = req.poll_json::<BeaconResponse<T>>()
+        {
+            *self = Self::Done(res.map(|r| r.data));
+        }
+        matches!(self, Self::Done(_))
+    }
+
+    fn into_result(self) -> Result<T, HttpClientError> {
+        match self {
+            Self::Done(res) => res,
+            Self::Pending(_) => unreachable!("checked done before consuming"),
+        }
+    }
+}
+
+struct StatePoll {
+    head: HeadSnapshot,
+    builders: PendingField<Vec<BuilderSummary>>,
+    payments: PendingField<Vec<BuilderPendingPayment>>,
+    withdrawals: PendingField<Vec<BuilderPendingWithdrawal>>,
+}
 
 enum PollPhase {
     Header { client: Arc<BeaconClient>, req: Box<PendingResponse> },
-    State { head: HeadSnapshot, fut: StateFetchFuture },
-}
-
-async fn fetch_json<T: Serialize + DeserializeOwned>(
-    req: PendingResponse,
-) -> Result<T, HttpClientError> {
-    let (status, bytes) = req.await?;
-    if !(200..300).contains(&status) {
-        return Err(HttpClientError::RequestFailed(format!("HTTP {status}")));
-    }
-    let resp: BeaconResponse<T> = serde_json::from_slice(&bytes)
-        .map_err(|e| HttpClientError::RequestFailed(e.to_string()))?;
-    Ok(resp.data)
+    State(Box<StatePoll>),
 }
 
 /// Non-blocking beacon-API poller for Gloas CL builder standings (relay + mapped wallets).
@@ -110,8 +119,7 @@ impl GloasStakePoller {
         }
         self.latest_head = Some(head);
         self.pending_head = Some(head);
-        if matches!(self.phase, Some(PollPhase::State { head: in_flight, .. }) if in_flight != head)
-        {
+        if matches!(&self.phase, Some(PollPhase::State(state)) if state.head != head) {
             self.phase = None;
         }
         self.next_poll = Instant::now();
@@ -160,69 +168,64 @@ impl GloasStakePoller {
                         }
                     }
                 }
-                PollPhase::State { head, mut fut } => {
-                    let mut cx = Context::from_waker(Waker::noop());
-                    match fut.as_mut().poll(&mut cx) {
-                        Poll::Pending => self.phase = Some(PollPhase::State { head, fut }),
-                        Poll::Ready((builders, payments, withdrawals)) => {
-                            if self.is_superseded(head) {
-                                self.next_poll = Instant::now();
-                                return;
+                PollPhase::State(mut state) => {
+                    if !(state.builders.poll() & state.payments.poll() & state.withdrawals.poll()) {
+                        self.phase = Some(PollPhase::State(state));
+                        return;
+                    }
+                    let StatePoll { head, builders, payments, withdrawals } = *state;
+                    if self.is_superseded(head) {
+                        self.next_poll = Instant::now();
+                        return;
+                    }
+                    let (state_slot, block_root, state_root) = head;
+                    match (
+                        builders.into_result(),
+                        payments.into_result(),
+                        withdrawals.into_result(),
+                    ) {
+                        (Ok(builders), Ok(payments), Ok(withdrawals)) => {
+                            let (builder_index, spendable_gwei) = identity.update_standings(
+                                state_slot,
+                                block_root,
+                                state_root,
+                                &builders,
+                                &payments,
+                                &withdrawals,
+                                chain_info.spec.min_deposit_amount,
+                            );
+                            let active = spendable_gwei.is_some();
+                            let status = (builder_index, active);
+                            if self.last_relay_status != Some(status) {
+                                info!(
+                                    ?builder_index,
+                                    active,
+                                    ?spendable_gwei,
+                                    state_slot,
+                                    "updated relay Gloas builder standing"
+                                );
+                                self.last_relay_status = Some(status);
                             }
-                            let (state_slot, block_root, state_root) = head;
-                            match (builders, payments, withdrawals) {
-                                (Ok(builders), Ok(payments), Ok(withdrawals)) => {
-                                    let (builder_index, spendable_gwei) = identity
-                                        .update_standings(
-                                            state_slot,
-                                            block_root,
-                                            state_root,
-                                            &builders,
-                                            &payments,
-                                            &withdrawals,
-                                            chain_info.spec.min_deposit_amount,
-                                        );
-                                    let active = spendable_gwei.is_some();
-                                    let status = (builder_index, active);
-                                    if self.last_relay_status != Some(status) {
-                                        info!(
-                                            ?builder_index,
-                                            active,
-                                            ?spendable_gwei,
-                                            state_slot,
-                                            "updated relay Gloas builder standing"
-                                        );
-                                        self.last_relay_status = Some(status);
-                                    }
-                                    // Keep `beacon_offset` sticky on the working client so nodes
-                                    // lacking pending-builder endpoints do not cause flapping.
-                                    self.next_poll = Instant::now() +
-                                        if active {
-                                            STAKE_POLL_INTERVAL
-                                        } else {
-                                            STAKE_RETRY_INTERVAL
-                                        };
-                                }
-                                (Ok(builders), payments, withdrawals) => {
-                                    // Without pending payments/withdrawals we can record reveal
-                                    // identity and disable signing on inactive/under-min balance,
-                                    // but enabling signing requires a complete snapshot.
-                                    identity.apply_partial_relay_builders(
-                                        &builders,
-                                        chain_info.spec.min_deposit_amount,
-                                    );
-                                    let err = payments.err().or_else(|| withdrawals.err());
-                                    warn!(
-                                        ?err,
-                                        state_slot, "failed to fetch Gloas pending builder state"
-                                    );
-                                    self.on_failure(num_beacons);
-                                }
-                                (Err(err), _, _) => {
-                                    warn!(%err, state_slot, "failed to poll Gloas CL stake state");
-                                    self.on_failure(num_beacons);
-                                }
-                            }
+                            // Keep `beacon_offset` sticky on the working client so nodes
+                            // lacking pending-builder endpoints do not cause flapping.
+                            self.next_poll = Instant::now() +
+                                if active { STAKE_POLL_INTERVAL } else { STAKE_RETRY_INTERVAL };
+                        }
+                        (Ok(builders), payments, withdrawals) => {
+                            // Without pending payments/withdrawals we can record reveal
+                            // identity and disable signing on inactive/under-min balance,
+                            // but enabling signing requires a complete snapshot.
+                            identity.apply_partial_relay_builders(
+                                &builders,
+                                chain_info.spec.min_deposit_amount,
+                            );
+                            let err = payments.err().or_else(|| withdrawals.err());
+                            warn!(?err, state_slot, "failed to fetch Gloas pending builder state");
+                            self.on_failure(num_beacons);
+                        }
+                        (Err(err), _, _) => {
+                            warn!(%err, state_slot, "failed to poll Gloas CL stake state");
+                            self.on_failure(num_beacons);
                         }
                     }
                 }
@@ -284,14 +287,15 @@ impl GloasStakePoller {
                 .get(&url("builder_pending_withdrawals")?)
                 .map_err(|e| e.to_string())?
                 .with_timeout(STAKE_REQUEST_TIMEOUT);
-            Ok::<_, String>(Box::pin(join3(
-                fetch_json(builders),
-                fetch_json(payments),
-                fetch_json(withdrawals),
-            )) as StateFetchFuture)
+            Ok::<_, String>(PollPhase::State(Box::new(StatePoll {
+                head,
+                builders: PendingField::Pending(builders),
+                payments: PendingField::Pending(payments),
+                withdrawals: PendingField::Pending(withdrawals),
+            })))
         })();
         match started {
-            Ok(fut) => self.phase = Some(PollPhase::State { head, fut }),
+            Ok(phase) => self.phase = Some(phase),
             Err(err) => {
                 warn!(%err, state_slot, "failed to start Gloas stake state queries");
                 self.on_failure(num_beacons);
