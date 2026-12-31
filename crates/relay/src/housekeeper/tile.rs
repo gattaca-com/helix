@@ -395,6 +395,7 @@ impl Tile<HelixSpine> for HousekeeperTile {
                             let Ok(state_root) = data.state.parse::<B256>()
                         {
                             self.gloas_stake_poller.on_head_event(
+                                idx,
                                 data.slot.as_u64(),
                                 data.block,
                                 state_root,

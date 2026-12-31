@@ -77,6 +77,7 @@ pub(crate) struct GloasStakePoller {
     builders_body: Bytes,
     next_poll: Instant,
     beacon_offset: usize,
+    sticky_beacon: Option<usize>,
     pending_head: Option<HeadSnapshot>,
     latest_head: Option<HeadSnapshot>,
     phase: Option<PollPhase>,
@@ -93,6 +94,7 @@ impl GloasStakePoller {
             builders_body,
             next_poll: Instant::now(),
             beacon_offset: 0,
+            sticky_beacon: None,
             pending_head: None,
             latest_head: None,
             phase: None,
@@ -110,7 +112,20 @@ impl GloasStakePoller {
 
     /// Triggers a direct state-root poll from a beacon head SSE event, dropping any superseded
     /// in-flight poll (older slot or same-slot reorg to a different block/state root).
-    pub fn on_head_event(&mut self, slot: u64, block_root: B256, state_root: B256) {
+    ///
+    /// Once pinned to a working beacon, head events from other nodes are ignored so a faster
+    /// node without pending-builder endpoints does not trigger 404s before the pinned node
+    /// imports the block.
+    pub fn on_head_event(
+        &mut self,
+        beacon_idx: usize,
+        slot: u64,
+        block_root: B256,
+        state_root: B256,
+    ) {
+        if self.sticky_beacon.is_some_and(|sticky| sticky != beacon_idx) {
+            return;
+        }
         let head = (slot, block_root, state_root);
         if self.latest_head.is_some_and(|(latest_slot, _, _)| slot < latest_slot) ||
             self.latest_head == Some(head)
@@ -208,6 +223,7 @@ impl GloasStakePoller {
                             }
                             // Keep `beacon_offset` sticky on the working client so nodes
                             // lacking pending-builder endpoints do not cause flapping.
+                            self.sticky_beacon = Some(self.beacon_offset % num_beacons);
                             self.next_poll = Instant::now() +
                                 if active { STAKE_POLL_INTERVAL } else { STAKE_RETRY_INTERVAL };
                         }
@@ -304,6 +320,7 @@ impl GloasStakePoller {
     }
 
     fn on_failure(&mut self, num_beacons: usize) {
+        self.sticky_beacon = None;
         self.beacon_offset = (self.beacon_offset + 1) % num_beacons.max(1);
         self.next_poll = Instant::now() + STAKE_RETRY_INTERVAL;
     }
@@ -403,7 +420,7 @@ mod tests {
         chain_info.spec.gloas_fork_epoch = Some(helix_types::Epoch::new(0));
         let identity = GloasBuilderIdentity::new(relay_kp);
         let mut poller = GloasStakePoller::new(&identity);
-        poller.on_head_event(445206, block_root, state_root);
+        poller.on_head_event(0, 445206, block_root, state_root);
 
         let deadline = Instant::now() + Duration::from_secs(4);
         while identity.bid_caps(445207, true, None).relay.available_stake_gwei == 0 {
@@ -419,5 +436,15 @@ mod tests {
         assert_eq!(caps.relay.available_stake_gwei, 9_000_000_000);
         // Offset remains pinned to the working beacon (index 1).
         assert_eq!(poller.beacon_offset, 1);
+        assert_eq!(poller.sticky_beacon, Some(1));
+
+        // An earlier head SSE from the non-sticky beacon (Silver, index 0) must not trigger
+        // a premature query against Lighthouse before Lighthouse imports the block.
+        let next_block = B256::repeat_byte(0xce);
+        let next_state = B256::repeat_byte(0xac);
+        poller.on_head_event(0, 445207, next_block, next_state);
+        assert_eq!(poller.pending_head, None);
+        poller.on_head_event(1, 445207, next_block, next_state);
+        assert_eq!(poller.pending_head, Some((445207, next_block, next_state)));
     }
 }
