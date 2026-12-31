@@ -87,7 +87,7 @@ impl AuctioneerHandle {
     pub fn get_execution_payload_bid(
         &self,
         params: GetExecutionPayloadBidParams,
-        last_sent: Option<(B256, U256)>,
+        last_sent: Option<(B256, U256, BlsPublicKeyBytes)>,
     ) -> Result<oneshot::Receiver<GetExecutionPayloadBidResult>, ChannelFull> {
         let (tx, rx) = oneshot::channel();
         trace!("sending to auctioneer");

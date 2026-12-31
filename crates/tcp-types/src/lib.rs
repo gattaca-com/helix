@@ -112,6 +112,46 @@ impl std::fmt::Display for Compression {
     }
 }
 
+#[repr(u8)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, AsRefStr, EnumString)]
+#[strum(serialize_all = "kebab-case", ascii_case_insensitive)]
+pub enum GloasBidType {
+    #[default]
+    Trusted = 0,
+    TrustlessFull = 1,
+    TrustlessPartial = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BidTypeError {
+    #[error("bid type not supported yet")]
+    UnsupportedNative,
+    #[error(
+        "invalid x-bid-type header, expected one of: trusted, trustless-full, trustless-partial"
+    )]
+    Invalid,
+}
+
+impl GloasBidType {
+    pub fn from_header_value(raw: &str) -> Result<Self, BidTypeError> {
+        let value = raw.trim();
+        if value.eq_ignore_ascii_case("native") {
+            return Err(BidTypeError::UnsupportedNative);
+        }
+        value.parse().map_err(|_| BidTypeError::Invalid)
+    }
+
+    pub fn is_trustless(self) -> bool {
+        !matches!(self, Self::Trusted)
+    }
+}
+
+impl Display for GloasBidType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_ref())
+    }
+}
+
 /// First message on a new TCP connection. SSZ-encoded.
 /// Server validates the (api_key, builder_pubkey) pair against the key cache; on failure drops the
 /// connection.
@@ -126,6 +166,8 @@ pub struct RegistrationMsg {
 pub enum ParseError {
     #[error("InvalidMergeType {0}")]
     InvalidMergeType(u8),
+    #[error("InvalidBidType flags {0:#04x}")]
+    InvalidBidType(u8),
     #[error("SubmissionTooShort")]
     SubmissionTooShort,
     #[error("DuplicateSequenceNumber {0}")]
@@ -163,6 +205,7 @@ impl TryFrom<&[u8]> for BidSubmissionHeader {
         let merge_type =
             MergeType::try_from(value[4]).map_err(|_| ParseError::InvalidMergeType(value[4]))?;
         let flags = BidSubmissionFlags::from_bits_retain(value[5]);
+        flags.bid_type()?;
 
         Ok(Self { sequence_number, merge_type, flags })
     }
@@ -195,6 +238,8 @@ bitflags::bitflags! {
         const PESSIMISTIC = 1 << 3;
         const DEHYDRATED_V2 = 1 << 4;
         const MERGING_V2 = 1 << 5;
+        const BID_TYPE_TRUSTLESS_FULL = 1 << 6;
+        const BID_TYPE_TRUSTLESS_PARTIAL = 1 << 7;
     }
 }
 
@@ -217,6 +262,19 @@ impl BidSubmissionFlags {
 
     pub fn merging_v2(&self) -> bool {
         self.contains(Self::MERGING_V2)
+    }
+
+    pub fn bid_type(&self) -> Result<GloasBidType, ParseError> {
+        match self.bits() >> 6 {
+            0 => Ok(GloasBidType::Trusted),
+            1 => Ok(GloasBidType::TrustlessFull),
+            2 => Ok(GloasBidType::TrustlessPartial),
+            _ => Err(ParseError::InvalidBidType(self.bits())),
+        }
+    }
+
+    pub fn with_bid_type(self, bid_type: GloasBidType) -> Self {
+        Self::from_bits_retain((self.bits() & 0x3f) | ((bid_type as u8) << 6))
     }
 }
 
@@ -289,20 +347,58 @@ mod tests {
     use super::*;
     #[test]
     fn test_bid_submission_header() {
-        let header = BidSubmissionHeader {
-            sequence_number: 1913,
-            merge_type: MergeType::Mergeable,
-            flags: BidSubmissionFlags::all(),
-        };
+        let base = BidSubmissionFlags::IS_DEHYDRATED |
+            BidSubmissionFlags::WITH_ADJUSTMENTS |
+            BidSubmissionFlags::ZSTD_COMPRESSED |
+            BidSubmissionFlags::PESSIMISTIC |
+            BidSubmissionFlags::DEHYDRATED_V2 |
+            BidSubmissionFlags::MERGING_V2;
+        for bid_type in
+            [GloasBidType::Trusted, GloasBidType::TrustlessFull, GloasBidType::TrustlessPartial]
+        {
+            let header = BidSubmissionHeader {
+                sequence_number: 1913,
+                merge_type: MergeType::Mergeable,
+                flags: base.with_bid_type(bid_type),
+            };
 
-        let mut buffer = Vec::new();
-        header.append_encoded(&mut buffer);
+            let mut buffer = Vec::new();
+            header.append_encoded(&mut buffer);
 
-        assert_eq!(buffer.len(), BID_SUB_HEADER_SIZE);
+            assert_eq!(buffer.len(), BID_SUB_HEADER_SIZE);
 
-        let decoded =
-            BidSubmissionHeader::try_from(buffer.as_slice()).expect("failed to decode header");
+            let decoded =
+                BidSubmissionHeader::try_from(buffer.as_slice()).expect("failed to decode header");
 
-        assert_eq!(decoded, header);
+            assert_eq!(decoded, header);
+            assert_eq!(decoded.flags.bid_type().unwrap(), bid_type);
+        }
+    }
+
+    #[test]
+    fn bid_type_tcp_and_header_parsing() {
+        let mut buf = Vec::new();
+        BidSubmissionHeader {
+            sequence_number: 1,
+            merge_type: MergeType::None,
+            flags: BidSubmissionFlags::BID_TYPE_TRUSTLESS_FULL |
+                BidSubmissionFlags::BID_TYPE_TRUSTLESS_PARTIAL,
+        }
+        .append_encoded(&mut buf);
+        assert!(matches!(
+            BidSubmissionHeader::try_from(buf.as_slice()),
+            Err(ParseError::InvalidBidType(_))
+        ));
+
+        for (raw, expected) in [
+            ("trusted", Ok(GloasBidType::Trusted)),
+            ("trustless-full", Ok(GloasBidType::TrustlessFull)),
+            ("trustless-partial", Ok(GloasBidType::TrustlessPartial)),
+            ("native", Err(BidTypeError::UnsupportedNative)),
+            ("bogus", Err(BidTypeError::Invalid)),
+            ("", Err(BidTypeError::Invalid)),
+        ] {
+            assert_eq!(GloasBidType::from_header_value(raw), expected, "{raw}");
+        }
     }
 }

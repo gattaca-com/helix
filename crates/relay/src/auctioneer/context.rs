@@ -47,8 +47,8 @@ use crate::{
         gloas_payload::EnvelopeReveal,
         seen_blocks::SeenBlocks,
         types::{
-            GloasPayload, PayloadEntry, PendingPayload, QuarantinedPayload, SlotData,
-            SubmissionRef, SubmissionRefKind,
+            GloasPayload, PayloadEntry, PendingPayload, QuarantinedPayload, ServedBidMeta,
+            SlotData, SubmissionRef, SubmissionRefKind,
         },
     },
     simulator::{
@@ -66,6 +66,8 @@ pub struct SlotContext {
     pub hydration_cache: HydrationCache,
     pub payloads: FxHashMap<B256, PayloadEntry>,
     pub gloas_payloads: PayloadStore<GloasPayload>,
+    /// Keyed by signed `ExecutionPayloadBid` root, rotated with `gloas_payloads`.
+    pub served_gloas_bids: PayloadStore<ServedBidMeta>,
     /// Awaiting simulation. Block hash in the key: adjustments may reuse the submission id.
     pub quarantined_payloads: FxHashMap<(Uuid, B256), QuarantinedPayload>,
     pub block_merger: BlockMerger,
@@ -197,6 +199,7 @@ impl<B: BidAdjustor> Context<B> {
                 Default::default(),
             ),
             gloas_payloads: PayloadStore::with_capacity(EXPECTED_PAYLOADS_PER_SLOT),
+            served_gloas_bids: PayloadStore::with_capacity(64),
             quarantined_payloads: FxHashMap::with_capacity_and_hasher(
                 EXPECTED_PAYLOADS_PER_SLOT,
                 Default::default(),
@@ -361,6 +364,7 @@ impl<B: BidAdjustor> Context<B> {
 
         if !self.payloads.is_empty() ||
             !self.gloas_payloads.is_empty() ||
+            !self.served_gloas_bids.is_empty() ||
             !self.quarantined_payloads.is_empty()
         {
             // here we need to deallocate a lot of data, taking more than 1s on busy slots
@@ -375,6 +379,7 @@ impl<B: BidAdjustor> Context<B> {
                 FxHashMap::with_capacity_and_hasher(EXPECTED_PAYLOADS_PER_SLOT, Default::default()),
             );
             let gloas_payloads_to_drop = self.gloas_payloads.rotate(EXPECTED_PAYLOADS_PER_SLOT);
+            let served_gloas_bids_to_drop = self.served_gloas_bids.rotate(64);
             let quarantined_to_drop = std::mem::replace(
                 &mut self.quarantined_payloads,
                 FxHashMap::with_capacity_and_hasher(EXPECTED_PAYLOADS_PER_SLOT, Default::default()),
@@ -392,6 +397,7 @@ impl<B: BidAdjustor> Context<B> {
                 let start = Instant::now();
                 drop(payloads_to_drop);
                 drop(gloas_payloads_to_drop);
+                drop(served_gloas_bids_to_drop);
                 drop(quarantined_to_drop);
                 info!("dropped {} payloads in {:?}", to_drop, start.elapsed())
             });
@@ -456,6 +462,10 @@ impl<B: BidAdjustor> Context<B> {
     pub fn handle_merge_response(&mut self, response: &BlockMergeResponse) -> bool {
         let block_hash = response.execution_payload.block_hash;
         if let Some(base) = self.gloas_payloads.get(&response.base_block_hash).cloned() {
+            if base.bid_type.is_trustless() {
+                warn!(%block_hash, "ignoring merged block derived from trustless gloas base");
+                return false;
+            }
             let max = self.builder_preferences.max_execution_payment(
                 &base.submission.bid_trace().proposer_pubkey,
                 self.bid_slot.as_u64(),
@@ -465,8 +475,9 @@ impl<B: BidAdjustor> Context<B> {
                 warn!(%block_hash, "failed to prepare merged gloas payload for storage");
                 return false;
             };
-            let merged = GloasPayload::new(merged, base.fee_recipient, base.receive_ns);
-            self.gloas_payloads.insert(block_hash, merged);
+            let merged =
+                GloasPayload::new(merged, base.fee_recipient, base.receive_ns, base.bid_type);
+            self.gloas_payloads.insert_verified(block_hash, merged);
             return true;
         }
         let Some(original_payload) = self.payloads.get(&response.base_block_hash) else {
@@ -653,6 +664,29 @@ pub fn send_submission_result<P>(
     }
 }
 
+impl PayloadStore<GloasPayload> {
+    /// Stores an optimistic (unverified) payload when no entry is present for `block_hash`.
+    /// Callers force conflicting submissions onto the quarantine path before calling this.
+    pub fn insert_unverified(&mut self, block_hash: B256, entry: GloasPayload) {
+        self.current.entry(block_hash).or_insert(entry);
+    }
+
+    /// Stores a simulation-verified payload, replacing any unverified optimistic entry while
+    /// preserving already-verified bytes on same-hash rebids.
+    pub fn insert_verified(&mut self, block_hash: B256, mut entry: GloasPayload) {
+        entry.verified = true;
+        if !self.current.get(&block_hash).is_some_and(|e| e.verified) {
+            self.current.insert(block_hash, entry);
+        }
+    }
+
+    pub fn mark_verified(&mut self, block_hash: &B256) {
+        if let Some(entry) = self.current.get_mut(block_hash) {
+            entry.verified = true;
+        }
+    }
+}
+
 #[cfg(test)]
 mod payload_store_tests {
     use super::*;
@@ -683,5 +717,52 @@ mod payload_store_tests {
 
         assert!(store.get_for_reveal(&hash).is_none());
         assert!(stale.contains_key(&hash), "handed back to be dropped off-thread");
+    }
+
+    #[test]
+    fn verified_gloas_payload_replaces_unverified_and_preserves_verified() {
+        use std::sync::Arc;
+
+        use alloy_primitives::{Address, U256};
+        use helix_types::{
+            BidTrace, ExecutionBlockHash, ExecutionPayloadGloas, GloasBidSubmission, GloasBidTrace,
+            GloasBidType, SignedBidSubmissionGloas, TestRandomSeed,
+        };
+
+        let hash = B256::repeat_byte(0xaa);
+        let make = |receive_ns: u64, value: u64| {
+            let mut payload = ExecutionPayloadGloas::default();
+            payload.block_hash = ExecutionBlockHash(hash);
+            let mut trace = BidTrace::test_random();
+            trace.block_hash = hash;
+            trace.value = U256::from(value);
+            let sub = SignedBidSubmissionGloas {
+                message: GloasBidTrace { trace, parent_block_root: B256::ZERO },
+                execution_payload: Arc::new(payload),
+                blobs_bundle: Default::default(),
+                execution_requests: Default::default(),
+                signature: Default::default(),
+            };
+            GloasPayload::new(
+                GloasBidSubmission::from_ssz_bytes(ssz::Encode::as_ssz_bytes(&sub).into()).unwrap(),
+                Address::ZERO,
+                receive_ns,
+                GloasBidType::TrustlessFull,
+            )
+        };
+
+        let mut store = PayloadStore::<GloasPayload>::with_capacity(4);
+        store.insert_unverified(hash, make(1, 10));
+        assert!(!store.get(&hash).unwrap().verified);
+
+        // Verified payload replaces the unverified entry.
+        store.insert_verified(hash, make(3, 30));
+        assert!(store.get(&hash).unwrap().verified);
+        assert_eq!(store.get(&hash).unwrap().receive_ns, 3);
+
+        // Subsequent verified or unverified rebids preserve the original verified payload bytes.
+        store.insert_unverified(hash, make(4, 40));
+        store.insert_verified(hash, make(5, 50));
+        assert_eq!(store.get(&hash).unwrap().receive_ns, 3);
     }
 }

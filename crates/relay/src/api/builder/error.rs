@@ -1,7 +1,9 @@
 use axum::response::{IntoResponse, Response};
 use helix_common::{decoder::DecoderError, local_cache::AuctioneerError, simulator::BlockSimError};
 use helix_database::error::DatabaseError;
-use helix_types::{BlockValidationError, BlsPublicKeyBytes, HydrationError, SigError};
+use helix_types::{
+    BidTypeError, BlockValidationError, BlsPublicKeyBytes, GloasBidType, HydrationError, SigError,
+};
 use http::StatusCode;
 
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +47,9 @@ pub enum BuilderApiError {
     #[error("invalid api key")]
     InvalidApiKey,
 
+    #[error("invalid api token")]
+    InvalidApiToken,
+
     #[error("request timeout")]
     RequestTimeout,
 
@@ -61,6 +66,15 @@ pub enum BuilderApiError {
         "submission pubkey doesn't match registration message pubkey; expected: {0}, receieved: {1}"
     )]
     InvalidBuilderPubkey(BlsPublicKeyBytes, BlsPublicKeyBytes),
+
+    #[error("{0}")]
+    InvalidBidType(#[from] BidTypeError),
+
+    #[error("adjustable submissions must be trusted bids, got {0}")]
+    AdjustableRequiresTrustedBid(GloasBidType),
+
+    #[error("mergeable submissions are not supported for trustless bids")]
+    MergeableNotSupportedForTrustlessBid,
 }
 
 impl IntoResponse for BuilderApiError {
@@ -88,9 +102,13 @@ impl BuilderApiError {
             BuilderApiError::SigError(_) |
             BuilderApiError::SimOnNextSlot |
             BuilderApiError::InvalidBuilderPubkey(_, _) |
+            BuilderApiError::InvalidBidType(_) |
+            BuilderApiError::AdjustableRequiresTrustedBid(_) |
+            BuilderApiError::MergeableNotSupportedForTrustlessBid |
             BuilderApiError::DeliveringPayload { .. } => StatusCode::BAD_REQUEST,
 
             BuilderApiError::InvalidApiKey |
+            BuilderApiError::InvalidApiToken |
             BuilderApiError::UntrustedBuilderOnDehydratedPayload => StatusCode::UNAUTHORIZED,
 
             BuilderApiError::InternalError |
@@ -125,6 +143,10 @@ impl BuilderApiError {
             BuilderApiError::HydrationError(e) => e.into(),
             BuilderApiError::UntrustedBuilderOnDehydratedPayload => "untrusted_builder",
             BuilderApiError::InvalidBuilderPubkey(..) => "invalid_pubkey",
+            BuilderApiError::InvalidApiToken => "invalid_api_token",
+            BuilderApiError::InvalidBidType(_) => "invalid_bid_type",
+            BuilderApiError::AdjustableRequiresTrustedBid(_) => "adjustable_trustless_bid",
+            BuilderApiError::MergeableNotSupportedForTrustlessBid => "mergeable_trustless_bid",
             BuilderApiError::InternalError => "internal_error",
             _ => "other",
         }

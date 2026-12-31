@@ -16,8 +16,8 @@ use helix_common::{
     beacon::{
         MultiBeaconClient,
         types::{
-            BeaconResponse, BuilderStatus, BuilderSummary, HeadEventData, PayloadAttributesEvent,
-            ProposerPreferencesEvent, SyncStatus,
+            BeaconResponse, HeadEventData, PayloadAttributesEvent, ProposerPreferencesEvent,
+            SyncStatus,
         },
     },
     chain_info::ChainInfo,
@@ -36,6 +36,7 @@ use crate::{
     housekeeper::{
         chain_head::ChainHead,
         duties::{DutiesFetchState, RequestedRegistrations, merge_partial_duties, process_duties},
+        gloas_stake::GloasStakePoller,
         inclusion_list_service::{IL_CUTOFF, IlFetchState},
         payload_attrs::process_payload_attributes,
         primev_service::{
@@ -57,8 +58,6 @@ const SYNC_STATUS_CHECK_INTERVAL: Duration = Duration::from_secs(4);
 const DUTIES_STALE_AFTER: Duration = Duration::from_secs(60);
 const SYNC_STATUS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const HEAD_BLOCK_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-const BUILDER_INDEX_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-const BUILDER_INDEX_MISSING_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Slot event stored in SharedVector and broadcast via spine.
 #[derive(Clone, Debug)]
@@ -148,9 +147,7 @@ pub struct HousekeeperTile {
     sync_best: Option<(usize, u64)>,
 
     gloas_builder_identity: Arc<GloasBuilderIdentity>,
-    builder_index_fetch: Option<PendingResponse>,
-    builder_index_next: Instant,
-    builder_status: Option<BuilderStatus>,
+    gloas_stake_poller: GloasStakePoller,
 
     /// Gloas head blocks being fetched for the auctioneer's reveal, keyed by root.
     head_block_fetches: Vec<(B256, PendingResponse)>,
@@ -243,10 +240,8 @@ impl HousekeeperTile {
             sync_check_pending: Vec::new(),
             sync_check_next: Instant::now(),
             sync_best: None,
+            gloas_stake_poller: GloasStakePoller::new(&gloas_builder_identity),
             gloas_builder_identity,
-            builder_index_fetch: None,
-            builder_index_next: Instant::now(),
-            builder_status: None,
             head_block_fetches: Vec::with_capacity(4),
             head: (Slot::new(0), B256::ZERO),
             deadline_slot: Slot::new(0),
@@ -395,6 +390,16 @@ impl Tile<HelixSpine> for HousekeeperTile {
                         {
                             self.head_block_fetches
                                 .push((data.block, req.with_timeout(HEAD_BLOCK_REQUEST_TIMEOUT)));
+                        }
+                        if chain_info.fork_at_slot(data.slot) == ForkName::Gloas &&
+                            let Ok(state_root) = data.state.parse::<B256>()
+                        {
+                            self.gloas_stake_poller.on_head_event(
+                                idx,
+                                data.slot.as_u64(),
+                                data.block,
+                                state_root,
+                            );
                         }
                         if data.slot >= self.head.0 {
                             self.head = (data.slot, data.block);
@@ -697,49 +702,13 @@ impl Tile<HelixSpine> for HousekeeperTile {
             }
         }
 
-        if let Some(req) = &mut self.builder_index_fetch &&
-            let Poll::Ready(result) = req.poll_json::<BeaconResponse<Vec<BuilderSummary>>>()
-        {
-            self.builder_index_fetch = None;
-            match result.map(|resp| resp.data.into_iter().next()) {
-                Ok(Some(builder)) => {
-                    if self.builder_status != Some(builder.status) {
-                        info!(
-                            builder_index = builder.index,
-                            status = ?builder.status,
-                            "found the relay's key in the Gloas builder registry"
-                        );
-                    }
-                    self.builder_status = Some(builder.status);
-                    self.gloas_builder_identity.set_builder_index(
-                        (builder.status == BuilderStatus::Active).then_some(builder.index),
-                    );
-                }
-                Ok(None) => {
-                    warn!("relay key is not in the Gloas builder registry");
-                    self.builder_status = None;
-                    self.gloas_builder_identity.set_builder_index(None);
-                    self.builder_index_next = Instant::now() + BUILDER_INDEX_MISSING_RETRY_INTERVAL;
-                }
-                Err(err) => warn!(%err, "failed to look up the relay's Gloas builder index"),
-            }
-        }
-        if self.builder_index_fetch.is_none() &&
-            self.builder_status != Some(BuilderStatus::Active) &&
-            Instant::now() >= self.builder_index_next &&
-            self.chain_head.chain_info().fork_at_slot(self.chain_head.head()) == ForkName::Gloas &&
-            let Some(c) = self.beacon_client.beacon_clients_by_last_response().next() &&
-            let Ok(url) = c.config.url.join("eth/v1/beacon/states/head/builders") &&
-            let Ok(req) = self.http_client.post(
-                &url,
-                serde_json::json!({ "ids": [self.gloas_builder_identity.keypair.pk.to_string()] })
-                    .to_string()
-                    .into(),
-            )
-        {
-            self.builder_index_fetch = Some(req.with_timeout(SYNC_STATUS_REQUEST_TIMEOUT));
-            self.builder_index_next = Instant::now() + BUILDER_INDEX_RETRY_INTERVAL;
-        }
+        self.gloas_stake_poller.poll(
+            &self.http_client,
+            &self.beacon_client,
+            self.chain_head.chain_info(),
+            self.chain_head.head(),
+            &self.gloas_builder_identity,
+        );
 
         // Poll for consensus IL result from multi-relay service.
         if let Some(rx) = &mut self.il_consensus_rx {

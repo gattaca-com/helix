@@ -43,7 +43,7 @@ pub trait Api: Clone + Send + Sync + 'static {
     type ApiProvider: ApiProvider;
 }
 
-pub use helix_common::api::HEADER_API_KEY;
+pub use helix_common::api::{HEADER_API_KEY, HEADER_BID_TYPE};
 
 pub const HEADER_API_TOKEN: &str = "x-api-token";
 pub const HEADER_SEQUENCE: &str = "x-sequence";

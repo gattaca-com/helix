@@ -9,7 +9,7 @@ use helix_common::{
     metrics::{BID_ADJUSTMENT_LATENCY, HYDRATION_CACHE_HITS, SUBMISSION_REJECTS},
     record_submission_step,
 };
-use helix_types::{ForkName, SignedBidSubmission, Submission};
+use helix_types::{ForkName, GloasBidType, SignedBidSubmission, Submission};
 use tracing::{error, trace};
 
 use crate::{
@@ -42,7 +42,7 @@ impl<B: BidAdjustor> Context<B> {
 
         trace!("validating submission");
         let start_val = Nanos::now();
-        let payload_attributes =
+        let (payload_attributes, payment_check) =
             match self.validate_submission(submission_data, &builder_info, slot_data) {
                 Ok(v) => v,
                 Err(e) => {
@@ -79,15 +79,19 @@ impl<B: BidAdjustor> Context<B> {
         let bid = Bid::from_submission_data(submission_data, payload_attributes.parent_root());
 
         // Block hashes leak and only the simulator checks them. Known builders may claim an
-        // unclaimed or own-builder_id hash; everything else is quarantined until simulated.
+        // unclaimed or own-builder_id hash; everything else — including any Gloas hash that still
+        // has an unverified optimistic payload — is quarantined and simulated independently.
+        let existing_gloas = (submission_data.submission.fork_name() == ForkName::Gloas)
+            .then(|| self.gloas_payloads.get_for_reveal(&bid.block_hash))
+            .flatten();
+        let has_unverified_gloas = existing_gloas.is_some_and(|stored| !stored.verified);
         let stored_builder = if submission_data.submission.fork_name() == ForkName::Gloas {
-            self.gloas_payloads
-                .get_for_reveal(&bid.block_hash)
-                .map(|stored| stored.submission.bid_trace().builder_pubkey)
+            existing_gloas.map(|stored| stored.submission.bid_trace().builder_pubkey)
         } else {
             self.payloads.get(&bid.block_hash).map(|stored| *stored.bid_data_ref().builder_pubkey)
         };
-        let is_trusted_claim = builder_info.builder_id.is_some() &&
+        let is_trusted_claim = !has_unverified_gloas &&
+            builder_info.builder_id.is_some() &&
             stored_builder.is_none_or(|stored| {
                 stored == bid.builder_pubkey ||
                     self.cache
@@ -97,7 +101,11 @@ impl<B: BidAdjustor> Context<B> {
 
         // Sorted before hydrating so the top bid update does not wait on the
         // payload: `validate_submission` already checked it can be hydrated.
-        let (optimistic_version, is_top_bid) = if self.sims.accept_optimistic() &&
+        // `trustless-full` bids risk relay CL stake, so require simulation to confirm EL payment
+        // to the relay wallet before entering the auction.
+        let (optimistic_version, is_top_bid) = if submission_data.bid_type !=
+            GloasBidType::TrustlessFull &&
+            self.sims.accept_optimistic() &&
             !self.failsafe_triggered.load(Ordering::Relaxed) &&
             is_trusted_claim &&
             self.should_process_optimistically(
@@ -163,7 +171,11 @@ impl<B: BidAdjustor> Context<B> {
         match &mut submission {
             SignedBidSubmission::Gloas(new) => {
                 if let Some(stored) = self.gloas_payloads.get_for_reveal(&bid.block_hash) &&
-                    stored.submission.bid_trace().builder_pubkey == bid.builder_pubkey
+                    stored.verified &&
+                    stored.submission.message.parent_block_root == new.message.parent_block_root &&
+                    stored.submission.bid_trace().builder_pubkey == bid.builder_pubkey &&
+                    stored.bid_type == submission_data.bid_type &&
+                    stored.submission.bid_trace().value == bid.value
                 {
                     *new = stored.submission.clone();
                     maybe_tx_root = None;
@@ -207,6 +219,7 @@ impl<B: BidAdjustor> Context<B> {
             trace,
             receive_ns: trace.receive_ns.0,
             submission_ref,
+            payment_check,
         };
 
         self.send_to_sim(req, false, producers);
@@ -237,7 +250,12 @@ impl<B: BidAdjustor> Context<B> {
             SignedBidSubmission::Gloas(submission) => {
                 let fee_recipient =
                     slot_data.registration_data.entry.registration.message.fee_recipient;
-                let entry = GloasPayload::new(submission, fee_recipient, trace.receive_ns.0);
+                let entry = GloasPayload::new(
+                    submission,
+                    fee_recipient,
+                    trace.receive_ns.0,
+                    submission_data.bid_type,
+                );
                 self.record_submission(
                     SignedBidSubmission::Gloas(entry.submission.clone()),
                     trace,
@@ -247,8 +265,8 @@ impl<B: BidAdjustor> Context<B> {
                     producers,
                 );
                 let block_hash = entry.submission.bid_trace().block_hash;
-                if is_trusted_claim {
-                    self.gloas_payloads.insert(block_hash, entry);
+                if is_optimistic && is_trusted_claim {
+                    self.gloas_payloads.insert_unverified(block_hash, entry);
                 } else {
                     self.quarantined_payloads
                         .insert((submission_id, block_hash), QuarantinedPayload::Gloas(entry));
@@ -342,9 +360,11 @@ impl<B: BidAdjustor> Context<B> {
                         self.payloads.insert(block_hash, entry);
                     }
                     Some(QuarantinedPayload::Gloas(entry)) => {
-                        self.gloas_payloads.insert(block_hash, entry);
+                        self.gloas_payloads.insert_verified(block_hash, entry);
                     }
-                    None => {}
+                    None => {
+                        self.gloas_payloads.mark_verified(&block_hash);
+                    }
                 }
                 self.bid_sorter.sort(*bid, trace, false, producers);
 

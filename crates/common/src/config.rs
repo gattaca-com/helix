@@ -7,7 +7,7 @@ use std::{
 
 use alloy_primitives::Address;
 use clap::Parser;
-use eyre::ensure;
+use eyre::{WrapErr, ensure};
 use flux::{tile::TileConfig, timing::Duration};
 use helix_types::{BlsKeypair, BlsPublicKey, BlsPublicKeyBytes, BlsSecretKey, Operator};
 use reqwest::Url;
@@ -104,6 +104,88 @@ pub struct RelayConfig {
     /// check and refuses delegated auths.
     #[serde(default)]
     pub request_auth_data: Vec<String>,
+    /// Gloas (ePBS) trustless bidding settings (relay payment wallet, mapped builder wallets).
+    #[serde(default)]
+    pub gloas: GloasConfig,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct GloasConfig {
+    /// Execution-layer wallet address paid by builders for `trustless-full` bids.
+    /// Unset disables `trustless-full` submissions.
+    #[serde(default)]
+    pub relay_payment_wallet: Option<Address>,
+    /// Staked CL builder wallets mapped from submission pubkeys for `trustless-partial` bids.
+    /// Secret keys are loaded from env vars or files, never stored inline in YAML.
+    #[serde(default)]
+    pub mapped_builders: Vec<GloasMappedBuilderConfig>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct GloasMappedBuilderConfig {
+    /// Builder pubkey carried in `BidTrace.builder_pubkey` on submissions.
+    pub builder_pubkey: BlsPublicKeyBytes,
+    /// Env var containing the hex-encoded 32-byte BLS secret key.
+    #[serde(default)]
+    pub secret_key_env: Option<String>,
+    /// File path containing the hex-encoded 32-byte BLS secret key.
+    #[serde(default)]
+    pub secret_key_path: Option<PathBuf>,
+}
+
+impl GloasMappedBuilderConfig {
+    pub fn load_keypair(&self) -> eyre::Result<BlsKeypair> {
+        let raw = match (&self.secret_key_env, &self.secret_key_path) {
+            (Some(var), None) => {
+                env::var(var).wrap_err_with(|| format!("env var {var} missing"))?
+            }
+            (None, Some(path)) => std::fs::read_to_string(path)
+                .wrap_err_with(|| format!("reading key file {}", path.display()))?,
+            _ => eyre::bail!("set exactly one of secret_key_env or secret_key_path"),
+        };
+        parse_bls_keypair(&raw)
+    }
+}
+
+fn parse_bls_keypair(raw: &str) -> eyre::Result<BlsKeypair> {
+    let trimmed = raw.trim();
+    let hex_str =
+        trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
+    let bytes = alloy_primitives::hex::decode(hex_str)?;
+    let sk = BlsSecretKey::deserialize(&bytes)
+        .map_err(|err| eyre::eyre!("invalid BLS secret key: {err:?}"))?;
+    Ok(BlsKeypair::from_components(sk.public_key(), sk))
+}
+
+impl GloasConfig {
+    /// Loads all mapped staked CL builder keypairs, rejecting duplicate submission pubkeys and
+    /// reuse of the relay's own staked CL key.
+    pub fn load_mapped_keypairs(
+        &self,
+        relay_pubkey: &BlsPublicKeyBytes,
+    ) -> eyre::Result<Vec<(BlsPublicKeyBytes, BlsKeypair)>> {
+        let mut seen =
+            FxHashSet::with_capacity_and_hasher(self.mapped_builders.len(), Default::default());
+        self.mapped_builders
+            .iter()
+            .map(|entry| {
+                ensure!(
+                    seen.insert(entry.builder_pubkey),
+                    "duplicate gloas mapped builder_pubkey: {}",
+                    entry.builder_pubkey
+                );
+                let kp = entry
+                    .load_keypair()
+                    .wrap_err_with(|| format!("gloas mapped builder {}", entry.builder_pubkey))?;
+                ensure!(
+                    BlsPublicKeyBytes::from(kp.pk.serialize()) != *relay_pubkey,
+                    "gloas mapped builder {} must not reuse the relay's own signing key",
+                    entry.builder_pubkey
+                );
+                Ok((entry.builder_pubkey, kp))
+            })
+            .collect()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -203,6 +285,7 @@ impl RelayConfig {
             operator_config: None,
             blacklist_provider: None,
             request_auth_data: Vec::new(),
+            gloas: GloasConfig::default(),
         }
     }
 }
@@ -320,15 +403,7 @@ pub fn expect_env_var(env_var: &str) -> String {
 
 pub fn load_keypair() -> BlsKeypair {
     let signing_key_str = expect_env_var("RELAY_KEY");
-    let signing_key_bytes =
-        alloy_primitives::hex::decode(signing_key_str).expect("invalid RELAY_KEY bytes");
-
-    let signing_key = BlsSecretKey::deserialize(signing_key_bytes.as_slice())
-        .expect("could not convert env signing key to SecretKey");
-
-    let public_key = signing_key.public_key();
-
-    BlsKeypair::from_components(public_key, signing_key)
+    parse_bls_keypair(&signing_key_str).expect("invalid RELAY_KEY")
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -658,6 +733,7 @@ impl RouterConfig {
             Route::GetTopBidV2,
             Route::GetInclusionList,
             Route::PromoteBuilder,
+            Route::UltrasoundBidCaps,
         ]);
 
         self.replace_condensed_with_real(Route::ProposerApi, &[
@@ -803,6 +879,7 @@ pub enum Route {
     ExecutionPayloadBidStream,
     SubmitBuilderPreferences,
     SubmitSignedBeaconBlock,
+    UltrasoundBidCaps,
 }
 
 impl Route {
@@ -814,6 +891,7 @@ impl Route {
             Route::GetTopBidV2 => format!("{PATH_BUILDER_API_V2}{PATH_GET_TOP_BID}"),
             Route::PromoteBuilder => format!("{PATH_BUILDER_API_V2}{PATH_PROMOTE_BUILDER}"),
             Route::GetInclusionList => format!("{PATH_BUILDER_API}{PATH_GET_INCLUSION_LIST}"),
+            Route::UltrasoundBidCaps => format!("{PATH_ULTRASOUND_BUILDER_API}{PATH_BID_CAPS}"),
             Route::Status => format!("{PATH_PROPOSER_API}{PATH_STATUS}"),
             Route::RegisterValidators => format!("{PATH_PROPOSER_API}{PATH_REGISTER_VALIDATORS}"),
             Route::GetHeader => format!("{PATH_PROPOSER_API}{PATH_GET_HEADER}"),

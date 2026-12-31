@@ -6,7 +6,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use helix_common::{
-    api::builder_api::MAX_PAYLOAD_LENGTH,
+    api::{HEADER_SIM_PAYMENT_RECIPIENT, HEADER_SIM_SKIP_PAYMENT, builder_api::MAX_PAYLOAD_LENGTH},
     blacklist::DisallowListPayload,
     simulator::{SszMergedValidationRequest, SszValidationResponse, TxDetail},
 };
@@ -399,6 +399,25 @@ async fn a_fulu_request_is_still_validated() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+async fn post_with_headers(
+    fixture: &Fixture,
+    route: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (StatusCode, String) {
+    let mut builder = Request::post(route);
+    for &(name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    let response = router(fixture.validator(), 4)
+        .oneshot(builder.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
 #[test]
 fn refusing_an_unsupported_fork_cannot_demote_a_builder() {
     // `SimulatorClient::ssz_request` maps 400 to `BlockValidationFailed`, which
@@ -407,4 +426,107 @@ fn refusing_an_unsupported_fork_cannot_demote_a_builder() {
     // optimistic status.
     assert_ne!(StatusCode::NOT_IMPLEMENTED, StatusCode::BAD_REQUEST);
     assert!(!helix_common::simulator::BlockSimError::RpcError.is_demotable());
+}
+
+#[tokio::test]
+async fn payment_override_headers_apply_on_gloas_and_reject_on_fulu() {
+    let fixture = Fixture::amsterdam().await;
+    // Funded genesis accounts distinct from coinbase (signers[0]) and proposer (signers[3]) so
+    // 21_000-gas transfers do not incur Amsterdam's new-account creation gas.
+    let relay_wallet = fixture.signers[2].address();
+    let listed = fixture.signers[1].address();
+    let fixture = fixture.disallow(&[listed]);
+    let payment = U256::from(ETH / 2);
+
+    // Block pays relay_wallet (not proposer) and touches no blacklisted address.
+    let built = fixture.build_block(
+        fixture.genesis_hash,
+        fixture.genesis_timestamp + 12,
+        vec![signed_transfer(
+            &fixture.signers[0],
+            fixture.chain_id,
+            0,
+            relay_wallet,
+            payment,
+            100 * GWEI,
+            0,
+        )],
+        Vec::new(),
+    );
+    let mut gloas_req = fixture.gloas_ssz_request(&built);
+    let mut sub =
+        helix_types::SignedBidSubmissionGloas::from_ssz_bytes(&gloas_req.signed_bid_submission)
+            .unwrap();
+    sub.message.trace.value = payment;
+    gloas_req.signed_bid_submission = sub.as_ssz_bytes();
+    let body = gloas_req.as_ssz_bytes();
+
+    let wallet_hex = format!("{relay_wallet:#x}");
+    let other_hex = format!("{:#x}", Address::repeat_byte(0x88));
+    // `/validate` checks proposer payment and rejects payment override headers.
+    for (route, headers, expected) in [
+        ("/validate", &[][..], StatusCode::BAD_REQUEST),
+        (
+            "/validate",
+            &[(HEADER_SIM_PAYMENT_RECIPIENT, wallet_hex.as_str())][..],
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/validate", &[(HEADER_SIM_SKIP_PAYMENT, "true")][..], StatusCode::BAD_REQUEST),
+        ("/validate_trustless", &[][..], StatusCode::BAD_REQUEST),
+        (
+            "/validate_trustless",
+            &[(HEADER_SIM_PAYMENT_RECIPIENT, wallet_hex.as_str())][..],
+            StatusCode::OK,
+        ),
+        (
+            "/validate_trustless",
+            &[(HEADER_SIM_PAYMENT_RECIPIENT, other_hex.as_str())][..],
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/validate_trustless", &[(HEADER_SIM_SKIP_PAYMENT, "true")][..], StatusCode::OK),
+    ] {
+        let (status, msg) = post_with_headers(&fixture, route, headers, body.clone()).await;
+        assert_eq!(status, expected, "{route} {headers:?}: {msg}");
+    }
+
+    // X-Skip-Payment still enforces the blacklist on Gloas.
+    let bl_built = fixture.build_block(
+        fixture.genesis_hash,
+        fixture.genesis_timestamp + 12,
+        vec![signed_transfer(
+            &fixture.signers[1],
+            fixture.chain_id,
+            0,
+            relay_wallet,
+            U256::from(1),
+            100 * GWEI,
+            0,
+        )],
+        Vec::new(),
+    );
+    let mut bl_req = fixture.gloas_ssz_request(&bl_built);
+    bl_req.apply_blacklist = true;
+    let (status, msg) = post_with_headers(
+        &fixture,
+        "/validate_trustless",
+        &[(HEADER_SIM_SKIP_PAYMENT, "true")],
+        bl_req.as_ssz_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{msg}");
+    assert!(msg.contains("blacklisted"), "{msg}");
+
+    // Payment override headers are rejected on non-Gloas (Fulu) requests.
+    let fulu_fixture = Fixture::new().await;
+    let fulu_built =
+        fulu_fixture.build_on(fulu_fixture.genesis_hash, fulu_fixture.genesis_timestamp + 12, 0);
+    let fulu_body = fulu_fixture.ssz_request(&fulu_built, true).as_ssz_bytes();
+    let (status, msg) = post_with_headers(
+        &fulu_fixture,
+        "/validate_trustless",
+        &[(HEADER_SIM_SKIP_PAYMENT, "true")],
+        fulu_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{msg}");
 }

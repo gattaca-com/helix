@@ -72,15 +72,18 @@ impl BidTrace {
         Slot::from(self.slot)
     }
 
-    pub fn eq_except_builder(&self, other: &BidTrace) -> bool {
+    pub fn eq_except_builder_and_value(&self, other: &BidTrace) -> bool {
         self.slot == other.slot &&
             self.parent_hash == other.parent_hash &&
             self.block_hash == other.block_hash &&
             self.proposer_pubkey == other.proposer_pubkey &&
             self.proposer_fee_recipient == other.proposer_fee_recipient &&
             self.gas_limit == other.gas_limit &&
-            self.gas_used == other.gas_used &&
-            self.value == other.value
+            self.gas_used == other.gas_used
+    }
+
+    pub fn eq_except_builder(&self, other: &BidTrace) -> bool {
+        self.eq_except_builder_and_value(other) && self.value == other.value
     }
 }
 
@@ -1080,6 +1083,30 @@ pub enum BlockValidationError {
 
     #[error("execution payment {got} gwei above proposer's max {max}")]
     ExecutionPaymentAboveMax { got: u64, max: u64 },
+
+    #[error("trustless bids are only supported on gloas slots (current fork: {fork_name:?})")]
+    TrustlessBidUnsupportedOnFork { fork_name: ForkName },
+
+    #[error("bid value {value} wei must be a whole number of gwei")]
+    BidValueNotWholeGwei { value: U256 },
+
+    #[error("trustless-full bids are not configured on this relay")]
+    TrustlessFullNotConfigured,
+
+    #[error("relay gloas identity is not active")]
+    RelayStakeNotActive,
+
+    #[error("bid value exceeds relay available stake ({bid_gwei} > {available_gwei} gwei)")]
+    BidExceedsRelayAvailableStake { bid_gwei: u64, available_gwei: u64 },
+
+    #[error("no gloas wallet mapped for builder")]
+    NoMappedGloasWallet,
+
+    #[error("mapped gloas wallet not active")]
+    MappedGloasWalletNotActive,
+
+    #[error("bid value exceeds spendable stake ({bid_gwei} > {available_gwei} gwei)")]
+    BidExceedsSpendableStake { bid_gwei: u64, available_gwei: u64 },
 
     #[error("bid trace does not match the payload stored for block hash {block_hash:?}")]
     BidTraceMismatch { block_hash: B256 },

@@ -63,6 +63,8 @@ impl SimPriority {
     }
 }
 
+pub use helix_common::api::PaymentCheck;
+
 #[derive(Debug, Clone)]
 pub struct ValidationRequest {
     /// Ingress id, copied from `SubmissionData`. Keys the sim telemetry.
@@ -81,6 +83,7 @@ pub struct ValidationRequest {
     pub trace: SubmissionTrace,
     pub receive_ns: u64,
     pub submission_ref: SubmissionRef,
+    pub payment_check: PaymentCheck,
 }
 
 pub type MergeResult = (usize, Result<Arc<BlockMergeResponse>, BlockSimError>);
@@ -189,8 +192,10 @@ pub struct Simulators {
     rx: crossbeam_channel::Receiver<SimulatorsEvent>,
     /// Sampled-so-far and seen-so-far counts per builder for the current slot.
     sample_state: FxHashMap<BlsPublicKeyBytes, SampleState>,
-    /// Blocks sent to a simulator this slot; resubmissions of the same block share the result.
-    seen_blocks: FxHashMap<B256, SeenBlock>,
+    /// Blocks sent to a simulator this slot; resubmissions of the same block by the same builder
+    /// on the same beacon parent under the same payment mode (and checked payment value for
+    /// EL-paid bids) share the result.
+    seen_blocks: FxHashMap<SeenBlockKey, SeenBlock>,
     /// If we have any synced simulator
     accept_optimistic: bool,
     /// Results produced synchronously (dropped/sampled-out/drained requests,
@@ -223,6 +228,7 @@ impl SimDone {
                     submission_id: req.submission_id,
                     // Never dispatched: zero skips sim telemetry in `emit_sim_outcome`.
                     block_hash: B256::ZERO,
+                    seen_key: SeenBlockKey::from_request(req),
                     txs: Vec::new(),
                     retried: false,
                 }),
@@ -285,11 +291,7 @@ impl Simulators {
                 SimulatorsEvent::TaskDone { id, error, result, elapsed } => {
                     self.on_task_response(id, error, elapsed, started);
                     if let SimResult::Validate((_, Some(inner))) = result.as_ref() {
-                        self.on_block_simulated(
-                            inner.block_hash,
-                            inner.submission_id,
-                            &inner.result,
-                        );
+                        self.on_block_simulated(inner.seen_key, inner.submission_id, &inner.result);
                     }
                     return Some(SimDone {
                         result: *result,
@@ -360,11 +362,11 @@ impl Simulators {
 
     fn on_block_simulated(
         &mut self,
-        block_hash: B256,
+        key: SeenBlockKey,
         submission_id: Uuid,
         result: &Result<SubmissionTrace, BlockSimError>,
     ) {
-        let Some(SeenBlock::InFlight(owner, _)) = self.seen_blocks.get(&block_hash) else {
+        let Some(SeenBlock::InFlight(owner, _)) = self.seen_blocks.get(&key) else {
             return;
         };
         if *owner != submission_id {
@@ -373,9 +375,9 @@ impl Simulators {
         let outcome = || result.as_ref().map(|_| ()).map_err(Clone::clone);
         // A non-demotable failure says nothing about the block, so a resubmission simulates again.
         let prev = if result.as_ref().is_err_and(|err| !err.is_demotable()) {
-            self.seen_blocks.remove(&block_hash)
+            self.seen_blocks.remove(&key)
         } else {
-            self.seen_blocks.insert(block_hash, SeenBlock::Done(outcome()))
+            self.seen_blocks.insert(key, SeenBlock::Done(outcome()))
         };
         let Some(SeenBlock::InFlight(_, waiting)) = prev else {
             return;
@@ -398,11 +400,17 @@ impl Simulators {
                 Some(SimulationResultInner {
                     submission_ref: req.submission_ref,
                     optimistic_version: req.optimistic_version(),
-                    bid: Some(Bid::new(req.version, &req.submission, req.parent_beacon_block_root)),
+                    bid: Some(Bid::new(
+                        req.version,
+                        &req.submission,
+                        req.parent_beacon_block_root,
+                        req.payment_check.bid_type(),
+                    )),
                     result: result.map(|()| req.trace),
                     submission_id: req.submission_id,
                     // Never dispatched: zero skips sim telemetry in `emit_sim_outcome`.
                     block_hash: B256::ZERO,
+                    seen_key: SeenBlockKey::from_request(&req),
                     txs: Vec::new(),
                     retried: false,
                 }),
@@ -475,7 +483,8 @@ impl Simulators {
 
         self.local_telemetry.sims_reqs += 1;
 
-        let seen = self.seen_blocks.get_mut(req.submission.block_hash());
+        let seen_key = SeenBlockKey::from_request(&req);
+        let seen = self.seen_blocks.get_mut(&seen_key);
         match seen.filter(|_| req.is_trusted_claim) {
             Some(SeenBlock::InFlight(_, waiting)) => {
                 self.local_telemetry.duplicate_skipped += 1;
@@ -578,7 +587,7 @@ impl Simulators {
             } else if let Some((req, response)) = self.merge_requests.next_req() {
                 started.extend(self.spawn_merge_sim(id, req, response));
             } else if let Some(req) = std::iter::from_fn(|| self.superseded.pop())
-                .find(|req| !self.seen_blocks.contains_key(req.submission.block_hash()))
+                .find(|req| !self.seen_blocks.contains_key(&SeenBlockKey::from_request(req)))
             {
                 self.local_telemetry.superseded_sent += 1;
                 started.extend(self.spawn_sim(id, req));
@@ -592,9 +601,10 @@ impl Simulators {
     /// block hash is zero (completion skips those too, keeping the pair).
     fn spawn_sim(&mut self, id: usize, req: ValidationRequest) -> Option<SimStarted> {
         let block_hash = *req.submission.block_hash();
+        let seen_key = SeenBlockKey::from_request(&req);
         if req.is_trusted_claim {
             self.seen_blocks
-                .entry(block_hash)
+                .entry(seen_key)
                 .or_insert_with(|| SeenBlock::InFlight(req.submission_id, Vec::new()));
         }
 
@@ -613,6 +623,7 @@ impl Simulators {
                     result: Err(BlockSimError::UnsupportedFork(fork)),
                     submission_id: req.submission_id,
                     block_hash,
+                    seen_key,
                     txs: Vec::new(),
                     retried: false,
                 }),
@@ -989,6 +1000,7 @@ pub struct SimulationResultInner {
     /// telemetry then.
     pub submission_id: Uuid,
     pub block_hash: B256,
+    pub(super) seen_key: SeenBlockKey,
     pub txs: Vec<TxDetail>,
     pub retried: bool,
 }
@@ -1256,6 +1268,44 @@ fn ssz_request(
     .into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct SeenBlockKey {
+    block_hash: B256,
+    parent_beacon_block_root: B256,
+    builder_pubkey: BlsPublicKeyBytes,
+    payment_check: PaymentCheck,
+    /// Required EL payment value for `Proposer`/`Recipient`; zero for `Skip` so trustless-partial
+    /// rebids with different CL values share one simulation.
+    checked_value: U256,
+}
+
+impl SeenBlockKey {
+    pub(super) fn from_request(req: &ValidationRequest) -> Self {
+        let trace = req.submission.bid_trace();
+        Self::new(
+            trace.block_hash,
+            req.parent_beacon_block_root,
+            trace.builder_pubkey,
+            req.payment_check,
+            trace.value,
+        )
+    }
+
+    fn new(
+        block_hash: B256,
+        parent_beacon_block_root: B256,
+        builder_pubkey: BlsPublicKeyBytes,
+        payment_check: PaymentCheck,
+        value: U256,
+    ) -> Self {
+        let checked_value = match payment_check {
+            PaymentCheck::Skip => U256::ZERO,
+            PaymentCheck::Proposer | PaymentCheck::Recipient(_) => value,
+        };
+        Self { block_hash, parent_beacon_block_root, builder_pubkey, payment_check, checked_value }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use helix_common::simulator::SszValidationRequest;
@@ -1281,5 +1331,183 @@ mod tests {
 
         assert!(request.decoder_params.is_none());
         assert_eq!(request.signed_bid_submission, submission.as_ssz_bytes());
+    }
+
+    #[test]
+    fn seen_blocks_isolates_builders_parents_payment_modes_and_values() {
+        let (mut pool, _tile) = Simulators::new(vec![]);
+        let hash = B256::repeat_byte(0x42);
+        let parent_a = B256::repeat_byte(0x11);
+        let parent_b = B256::repeat_byte(0x22);
+        let builder_a = BlsPublicKeyBytes::from([1u8; 48]);
+        let builder_b = BlsPublicKeyBytes::from([2u8; 48]);
+        let recipient = PaymentCheck::Recipient(Address::repeat_byte(0x77));
+        let v1 = U256::from(100u64);
+        let v2 = U256::from(200u64);
+
+        // PaymentCheck::Skip reuses across values for the same (builder, parent), but never across
+        // builders, beacon parents, or other payment modes.
+        pool.seen_blocks.insert(
+            SeenBlockKey::new(hash, parent_a, builder_a, PaymentCheck::Skip, v1),
+            SeenBlock::Done(Ok(())),
+        );
+        assert!(pool.seen_blocks.contains_key(&SeenBlockKey::new(
+            hash,
+            parent_a,
+            builder_a,
+            PaymentCheck::Skip,
+            v2,
+        )));
+        assert!(!pool.seen_blocks.contains_key(&SeenBlockKey::new(
+            hash,
+            parent_a,
+            builder_b,
+            PaymentCheck::Skip,
+            v1,
+        )));
+        assert!(!pool.seen_blocks.contains_key(&SeenBlockKey::new(
+            hash,
+            parent_b,
+            builder_a,
+            PaymentCheck::Skip,
+            v1,
+        )));
+        assert!(!pool.seen_blocks.contains_key(&SeenBlockKey::new(
+            hash,
+            parent_a,
+            builder_a,
+            PaymentCheck::Proposer,
+            v1,
+        )));
+        assert!(
+            !pool
+                .seen_blocks
+                .contains_key(&SeenBlockKey::new(hash, parent_a, builder_a, recipient, v1,))
+        );
+
+        // Recipient and Proposer isolate distinct required payment values so a lower-value
+        // simulation cannot authorize a higher unpaid bid.
+        pool.seen_blocks.insert(
+            SeenBlockKey::new(hash, parent_a, builder_a, recipient, v1),
+            SeenBlock::Done(Ok(())),
+        );
+        assert!(
+            pool.seen_blocks
+                .contains_key(&SeenBlockKey::new(hash, parent_a, builder_a, recipient, v1,))
+        );
+        assert!(
+            !pool
+                .seen_blocks
+                .contains_key(&SeenBlockKey::new(hash, parent_a, builder_a, recipient, v2,))
+        );
+
+        pool.seen_blocks.insert(
+            SeenBlockKey::new(hash, parent_a, builder_a, PaymentCheck::Proposer, v1),
+            SeenBlock::Done(Ok(())),
+        );
+        assert!(pool.seen_blocks.contains_key(&SeenBlockKey::new(
+            hash,
+            parent_a,
+            builder_a,
+            PaymentCheck::Proposer,
+            v1,
+        )));
+        assert!(!pool.seen_blocks.contains_key(&SeenBlockKey::new(
+            hash,
+            parent_a,
+            builder_a,
+            PaymentCheck::Proposer,
+            v2,
+        )));
+    }
+
+    #[test]
+    fn two_builders_same_hash_do_not_share_inflight_or_cached_failures() {
+        let (mut pool, _tile) = Simulators::new(vec![]);
+        let hash = B256::repeat_byte(0x55);
+        let parent = B256::repeat_byte(0x11);
+        let builder_a = BlsPublicKeyBytes::from([1u8; 48]);
+        let builder_b = BlsPublicKeyBytes::from([2u8; 48]);
+        let recipient = PaymentCheck::Recipient(Address::repeat_byte(0x77));
+        let value = U256::from(500u64);
+
+        let make_req = |builder_pubkey: BlsPublicKeyBytes, submission_id: Uuid, receive_ns: u64| {
+            let mut sub = SignedBidSubmissionFulu::test_random();
+            sub.blobs_bundle = Default::default();
+            sub.message.block_hash = hash;
+            sub.message.builder_pubkey = builder_pubkey;
+            sub.message.value = value;
+            sub.message.slot = 10;
+            ValidationRequest {
+                submission_id,
+                priority: SimPriority::Top,
+                is_top_bid: true,
+                is_optimistic: false,
+                is_trusted_claim: true,
+                apply_blacklist: false,
+                registered_gas_limit: 30_000_000,
+                parent_beacon_block_root: parent,
+                inclusion_list: Default::default(),
+                submission: SignedBidSubmission::Fulu(sub),
+                tx_root: None,
+                version: SubmissionVersion::new(receive_ns, None),
+                trace: SubmissionTrace::default(),
+                receive_ns,
+                submission_ref: SubmissionRef::default(),
+                payment_check: recipient,
+            }
+        };
+
+        pool.last_bid_slot = 10;
+        let id_a = Uuid::new_v4();
+        let req_a = make_req(builder_a, id_a, 1);
+        let key_a = SeenBlockKey::from_request(&req_a);
+        // Simulate A in-flight on the same hash, parent, payment mode, and value.
+        pool.seen_blocks.insert(key_a, SeenBlock::InFlight(id_a, Vec::new()));
+
+        // Builder B's overlapping submission must NOT coalesce into A's in-flight entry.
+        let id_b1 = Uuid::new_v4();
+        let req_b1 = make_req(builder_b, id_b1, 2);
+        pool.dispatch(req_b1, false);
+        assert_eq!(pool.local_telemetry.duplicate_skipped, 0);
+        assert_eq!(pool.local_telemetry.queued, 1);
+        assert!(pool.answered.is_empty());
+
+        // Builder A fails with a demotable error; B must receive no cached failure.
+        pool.on_block_simulated(
+            key_a,
+            id_a,
+            &Err(BlockSimError::BlockValidationFailed("bad".into())),
+        );
+        assert!(pool.answered.is_empty());
+
+        // Builder B's subsequent submission after A's cached failure must still not inherit it
+        // (it queues as a fresh simulation, dropping B's superseded queued request instead).
+        let id_b2 = Uuid::new_v4();
+        let req_b2 = make_req(builder_b, id_b2, 3);
+        pool.dispatch(req_b2, false);
+        assert_eq!(pool.local_telemetry.duplicate_skipped, 0);
+        assert_eq!(pool.local_telemetry.queued, 2);
+        assert!(pool.answered.iter().all(|d| match &d.result {
+            SimResult::Validate((_, Some(inner))) => {
+                inner.submission_id != id_b2 &&
+                    !matches!(inner.result, Err(BlockSimError::BlockValidationFailed(_)))
+            }
+            _ => true,
+        }));
+
+        // Builder A retrying the same key DOES hit A's own cached failure.
+        pool.answered.clear();
+        let id_a2 = Uuid::new_v4();
+        pool.dispatch(make_req(builder_a, id_a2, 4), false);
+        assert_eq!(pool.local_telemetry.duplicate_skipped, 1);
+        assert_eq!(pool.answered.len(), 1);
+        match &pool.answered[0].result {
+            SimResult::Validate((_, Some(inner))) => {
+                assert_eq!(inner.submission_id, id_a2);
+                assert!(matches!(inner.result, Err(BlockSimError::BlockValidationFailed(_))));
+            }
+            _ => panic!("expected cached validation failure for builder A"),
+        }
     }
 }

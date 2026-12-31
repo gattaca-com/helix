@@ -22,7 +22,8 @@ use tracing::{debug, error, info, trace, warn};
 use crate::{
     auctioneer::{
         BlockMergeResponse,
-        types::{GloasPayload, PayloadEntry, execution_payment_gwei},
+        types::{GloasPayload, PayloadEntry},
+        validation::check_gloas_trusted_cap,
     },
     block_merging::{merged_gloas_submission, observe_pipe},
 };
@@ -47,7 +48,7 @@ pub struct BlockMerger {
     config: RelayConfig,
     local_cache: LocalCache,
     best_merged_blocks: FxHashMap<Address, BestMergedBlock>,
-    best_merged_gloas: FxHashMap<Address, BestMergedGloas>,
+    best_merged_gloas: FxHashMap<(Address, B256), BestMergedGloas>,
     /// Base block hashes for which `get_header` found that the merged bid only differed
     /// from the original in the payment tx (and lost out on value because of it). Checked
     /// again in `prepare_merged_payload_for_storage` so we can log when the same original
@@ -192,9 +193,11 @@ impl BlockMerger {
     }
 
     /// The merged block to serve in place of the sorter's `original` Gloas bid, if any.
-    pub fn gloas_header(&self, original: &GloasPayload) -> Option<B256> {
+    pub fn gloas_header(&self, original: &GloasPayload, parent_root: B256) -> Option<B256> {
         let trace = original.submission.bid_trace();
-        let Some(entry) = self.best_merged_gloas.get(&original.submission.fee_recipient()) else {
+        let Some(entry) =
+            self.best_merged_gloas.get(&(original.submission.fee_recipient(), parent_root))
+        else {
             MERGED_BID_DECISION.with_label_values(&["no_block_for_builder"]).inc();
             return None;
         };
@@ -231,9 +234,7 @@ impl BlockMerger {
             MERGE_STORE.with_label_values(&["not_valuable"]).inc();
             return None;
         }
-        if max_execution_payment
-            .is_some_and(|max| execution_payment_gwei(response.proposer_value) > max)
-        {
+        if check_gloas_trusted_cap(response.proposer_value, max_execution_payment).is_err() {
             MERGE_STORE.with_label_values(&["above_max"]).inc();
             return None;
         }
@@ -258,14 +259,17 @@ impl BlockMerger {
             blob_count: base.submission.num_blobs(),
             gas_used: trace.gas_used,
         });
-        self.best_merged_gloas.insert(base.submission.fee_recipient(), BestMergedGloas {
-            base_block_receive_ns: base.receive_ns,
-            max_merged_bid_age_ms: self.max_merged_bid_age_ms(&trace.builder_pubkey),
-            block_hash: payload.block_hash,
-            parent_hash: payload.parent_hash,
-            value: response.proposer_value,
-            builder_pubkey: trace.builder_pubkey,
-        });
+        self.best_merged_gloas.insert(
+            (base.submission.fee_recipient(), base.submission.message.parent_block_root),
+            BestMergedGloas {
+                base_block_receive_ns: base.receive_ns,
+                max_merged_bid_age_ms: self.max_merged_bid_age_ms(&trace.builder_pubkey),
+                block_hash: payload.block_hash,
+                parent_hash: payload.parent_hash,
+                value: response.proposer_value,
+                builder_pubkey: trace.builder_pubkey,
+            },
+        );
         MERGE_STORE.with_label_values(&["stored"]).inc();
         MERGE_STORE_DELTA.observe(gwei(response.proposer_value.saturating_sub(trace.value)));
         Some(merged)

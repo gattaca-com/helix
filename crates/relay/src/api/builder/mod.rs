@@ -1,4 +1,5 @@
 pub mod api;
+mod bid_caps;
 pub mod error;
 pub mod get_inclusion_list;
 pub mod types;
